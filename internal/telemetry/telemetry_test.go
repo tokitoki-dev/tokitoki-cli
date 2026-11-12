@@ -19,7 +19,7 @@ func testLogger() *slog.Logger {
 }
 
 // A fresh install pings immediately; a second run inside the interval is
-// throttled by the stamp file; `set key` bypasses the throttle.
+// throttled; `set key` bypasses the throttle.
 func TestPingThrottleAndPayload(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())

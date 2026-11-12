@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -82,14 +81,32 @@ func run(args []string) int {
 	if crashed {
 		forwardLog(true)
 	}
+	bracketed := logsRun(command)
 	started := time.Now()
-	runLogger.Info("run started")
+	if bracketed {
+		runLogger.Info("run started")
+	}
 	code := dispatch(args)
-	runLogger.Info("run finished", "exit_code", code, "duration_ms", time.Since(started).Milliseconds())
+	if bracketed || code != 0 {
+		runLogger.Info("run finished", "exit_code", code, "duration_ms", time.Since(started).Milliseconds())
+	}
 	if forwardsLog(command) {
 		forwardLog(false)
 	}
 	return code
+}
+
+// logsRun picks the commands whose runs are bracketed in the log. The ones
+// left out read a local file and print it: they cannot hang on a network or
+// be killed mid-work, front-ends call them far more often than anything
+// else, and their two lines apiece were most of the log. One that fails
+// still logs its finish, and whatever went wrong inside it.
+func logsRun(command string) bool {
+	switch command {
+	case "get", "project", "data-dir", "server-url":
+		return false
+	}
+	return true
 }
 
 // forwardsLog picks the commands that carry the log's errors to the server
@@ -215,20 +232,15 @@ func runSyncCommand(args []string) int {
 }
 
 // maybeCheckUpdate self-updates at most once per updateInterval across
-// runs. The stamp file's mtime is the whole record — written before the
-// attempt so network failures are throttled the same as successes.
+// runs. The check is claimed before the attempt, so network failures are
+// throttled the same as successes.
 func maybeCheckUpdate(logger *slog.Logger) {
-	dir, err := store.InitializeDataDir()
+	due, err := updateCheckDue()
 	if err != nil {
 		logger.Warn("tokitoki update check skipped", "error", err)
 		return
 	}
-	stamp := filepath.Join(dir, "last-update-check")
-	if info, err := os.Stat(stamp); err == nil && time.Since(info.ModTime()) < updateInterval {
-		return
-	}
-	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
-		logger.Warn("tokitoki update check skipped", "error", err)
+	if !due {
 		return
 	}
 
@@ -455,6 +467,19 @@ func runGet(args []string) int {
 	return 0
 }
 
+func updateCheckDue() (bool, error) {
+	dir, err := store.InitializeDataDir()
+	if err != nil {
+		return false, err
+	}
+	usageDB, err := usagedb.Open(store.UsageDBPath(dir))
+	if err != nil {
+		return false, err
+	}
+	defer usageDB.Close()
+	return usageDB.Due("update-check", updateInterval)
+}
+
 func runVerify(args []string) int {
 	if len(args) < 1 || len(args) > 2 || args[0] != "key" {
 		fmt.Fprintln(os.Stderr, "usage: tokitoki verify key [<key>]")
@@ -568,6 +593,10 @@ func runProject(args []string) int {
 // runStats aggregates the local event database into a JSON report. It never
 // touches the network and needs no API key: this is what front-ends render so
 // a fresh install has something to show before any configuration.
+// statsMaxDays is the longest window `stats` reports: what the local
+// database keeps.
+const statsMaxDays = int(usagedb.Retention / (24 * time.Hour))
+
 func runStats(args []string) int {
 	flags := flag.NewFlagSet("tokitoki stats", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -580,9 +609,16 @@ func runStats(args []string) int {
 		fmt.Fprintln(os.Stderr, "tokitoki stats does not accept positional arguments")
 		return 2
 	}
-	if *days < 1 || *days > 366 {
-		fmt.Fprintln(os.Stderr, "tokitoki stats --days must be between 1 and 366")
+	if *days < 1 {
+		fmt.Fprintln(os.Stderr, "tokitoki stats --days must be at least 1")
 		return 2
+	}
+	// Events older than the retention period are gone, so a longer window
+	// would be answered with a quiet undercount. A shorter report that says
+	// how many days it covers is the honest answer — and unlike an error, one
+	// a front-end asking for more can still draw.
+	if *days > statsMaxDays {
+		*days = statsMaxDays
 	}
 
 	logger := defaultLogger()
@@ -1325,7 +1361,7 @@ COMMANDS
   set hostname <NAME>           Name this machine on the dashboard
   get key|hostname|dashboard-url  Retrieve settings
   verify key [<KEY>]            Test API key
-  stats [--days N]              Report local usage stats as JSON (default 30 days)
+  stats [--days N]              Report local usage stats as JSON (default 30 days, at most 90)
   today [--project NAME]        Today's active time and tokens, from the server
   project [OPTIONS]             Show the project a file or folder belongs to
   upload enable|disable|status  Turn uploading on or off

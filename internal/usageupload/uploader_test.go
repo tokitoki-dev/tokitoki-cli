@@ -2,6 +2,7 @@ package usageupload
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -145,7 +146,8 @@ func TestSyncPendingKeepsRejectionsVisible(t *testing.T) {
 	defer server.Close()
 	pointAt(t, server.URL)
 
-	db, err := usagedb.Open(filepath.Join(t.TempDir(), "usage.db"))
+	path := filepath.Join(t.TempDir(), "usage.db")
+	db, err := usagedb.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,14 +174,20 @@ func TestSyncPendingKeepsRejectionsVisible(t *testing.T) {
 		t.Fatalf("pending = %+v, want none", pending)
 	}
 
-	// Pruning removes uploaded events and leaves rejected ones behind, so what
-	// survives says which status each event carries.
-	pruned, err := db.PruneUploaded(now.Add(24 * time.Hour))
+	// Each event carries its own outcome.
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pruned != 1 {
-		t.Fatalf("pruned = %d, want 1 (only the accepted event is uploaded)", pruned)
+	defer raw.Close()
+	for id, want := range map[string]string{"keep-me": "uploaded", "drop-me": "rejected"} {
+		var status string
+		if err := raw.QueryRow(`SELECT status FROM usage_events WHERE id = ?`, id).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != want {
+			t.Fatalf("status of %s = %q, want %q", id, status, want)
+		}
 	}
 	// The rejected event is still queued as rejected rather than gone or retried.
 	if _, err := db.InsertEvents([]usage.Entry{

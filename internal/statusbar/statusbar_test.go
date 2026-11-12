@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
 func TestFetch(t *testing.T) {
@@ -66,7 +67,11 @@ func TestFetchRejectsEmptyReport(t *testing.T) {
 }
 
 func TestSaveThenLoadIsStale(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := usagedb.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
 	if _, ok := Load(dir, ""); ok {
 		t.Fatal("Load() ok = true before anything was saved")
 	}
@@ -86,20 +91,5 @@ func TestSaveThenLoadIsStale(t *testing.T) {
 	report, _ = Load(dir, "b")
 	if report.Project != nil || report.Text != "1h 2m" {
 		t.Fatalf("Load() for another project = %+v, want the total without the project share", report)
-	}
-}
-
-// The cached report is something Tokitoki knows, so it lives with the queue
-// in data/, not with the locks and stamps in state/.
-func TestSaveWritesUnderData(t *testing.T) {
-	dir := t.TempDir()
-	if err := Save(dir, Report{Date: "2026-09-20", Text: "0h 5m"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "data", CacheFile)); err != nil {
-		t.Fatalf("report not under data/: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "state", CacheFile)); err == nil {
-		t.Fatal("report still written under state/")
 	}
 }

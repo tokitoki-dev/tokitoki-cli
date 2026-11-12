@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
 // sink is a stand-in for POST /api/diagnostics that keeps what it was sent.
@@ -81,6 +82,16 @@ func logLine(when time.Time, level string, pid int, cmd, msg string, attrs ...an
 	}
 	data, _ := json.Marshal(line)
 	return string(data) + "\n"
+}
+
+func openDB(t *testing.T, dir string) *usagedb.DB {
+	t.Helper()
+	db, err := usagedb.Open(store.UsageDBPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
 func appendLog(t *testing.T, dir string, lines ...string) {
@@ -241,13 +252,14 @@ func TestARepeatingFaultIsReportedOnceADayWithItsCount(t *testing.T) {
 	}
 
 	// A day later it still happens: report it, and the two that were held back.
+	db := openDB(t, dir)
 	var sent map[string]shipped
-	readJSON(store.StatePath(dir, shippedFile), &sent)
+	db.Meta(usagedb.MetaLogShipped, &sent)
 	for fp, record := range sent {
 		record.At = record.At.Add(-25 * time.Hour)
 		sent[fp] = record
 	}
-	if err := writeJSON(store.StatePath(dir, shippedFile), sent); err != nil {
+	if err := db.SetMeta(usagedb.MetaLogShipped, sent); err != nil {
 		t.Fatal(err)
 	}
 	appendLog(t, dir, fault(6))
@@ -317,7 +329,7 @@ func TestARunThatNeverFinishedIsReported(t *testing.T) {
 	// pid 44's start line is behind the cursor now. It has to be remembered,
 	// or a run that dies young is never noticed.
 	var cursor state
-	readJSON(store.StatePath(dir, cursorFile), &cursor)
+	openDB(t, dir).Meta(usagedb.MetaLogCursor, &cursor)
 	if _, waiting := cursor.Pending["44"]; !waiting || len(cursor.Pending) != 1 {
 		t.Fatalf("pending = %v, want pid 44 alone", cursor.Pending)
 	}

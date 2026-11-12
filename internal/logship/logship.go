@@ -28,7 +28,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -38,6 +37,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
 const (
@@ -64,9 +64,7 @@ const (
 	maxContextLines = 20
 	maxContextLine  = 1000
 
-	stampFile   = "log-ship"
-	cursorFile  = "log-cursor.json"
-	shippedFile = "log-shipped.json"
+	stampKey = "log-ship"
 )
 
 // Options says where the log is and where its errors go.
@@ -140,20 +138,26 @@ func Ship(ctx context.Context, opts Options) error {
 		return nil
 	}
 
-	stamp := store.StatePath(opts.DataDir, stampFile)
-	if info, err := os.Stat(stamp); err == nil && !opts.Force && time.Since(info.ModTime()) < interval {
-		return nil
+	db, err := usagedb.Open(store.UsageDBPath(opts.DataDir))
+	if err != nil {
+		return err
 	}
-	// Stamped before the attempt, so a server that is down is asked again in
+	defer db.Close()
+
+	// Claimed before the attempt, so a server that is down is asked again in
 	// ten minutes, not on every heartbeat.
-	if err := touch(stamp); err != nil {
+	every := interval
+	if opts.Force {
+		every = 0
+	}
+	if due, err := db.Due(stampKey, every); err != nil || !due {
 		return err
 	}
 
 	var cursor state
-	readJSON(store.StatePath(opts.DataDir, cursorFile), &cursor)
+	db.Meta(usagedb.MetaLogCursor, &cursor)
 	sent := map[string]shipped{}
-	readJSON(store.StatePath(opts.DataDir, shippedFile), &sent)
+	db.Meta(usagedb.MetaLogShipped, &sent)
 
 	now := time.Now()
 	events, next, err := collect(store.LogPath(opts.DataDir, store.LogFile), cursor, now)
@@ -170,10 +174,10 @@ func Ship(ctx context.Context, opts Options) error {
 		}
 	}
 
-	if err := writeJSON(store.StatePath(opts.DataDir, cursorFile), next); err != nil {
+	if err := db.SetMeta(usagedb.MetaLogCursor, next); err != nil {
 		return err
 	}
-	return writeJSON(store.StatePath(opts.DataDir, shippedFile), sent)
+	return db.SetMeta(usagedb.MetaLogShipped, sent)
 }
 
 // collect reads the log from the cursor and returns the Error lines found,
@@ -493,41 +497,4 @@ func text(value any) string {
 func number(value any) float64 {
 	n, _ := value.(float64)
 	return n
-}
-
-func touch(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	now := time.Now()
-	return os.Chtimes(path, now, now)
-}
-
-// readJSON leaves target as it was when the file is missing or unreadable:
-// state that cannot be read is state that starts over.
-func readJSON(path string, target any) {
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, target)
-	}
-}
-
-// writeJSON replaces path atomically, so a pass killed mid-write leaves the
-// previous state, not half of the next.
-func writeJSON(path string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	staging := path + ".tmp"
-	if err := os.WriteFile(staging, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(staging, path)
 }

@@ -310,16 +310,24 @@ func (c *Client) Today(ctx context.Context, project string) (statusbar.Report, e
 		ctx = context.Background()
 	}
 	report, err := statusbar.Fetch(ctx, usageupload.BaseURL(), apiKey, project)
+	if errors.Is(err, statusbar.ErrUnauthorized) {
+		return statusbar.Report{}, err
+	}
+	// The cache is a convenience on both sides of this: a database that will
+	// not open costs the fallback, never the answer the server just gave.
+	usageDB, dbErr := usagedb.Open(store.UsageDBPath(c.dataDir))
+	if dbErr != nil {
+		c.logger.Warn("today: cache unavailable", "error", dbErr)
+		return report, err
+	}
+	defer usageDB.Close()
 	if err == nil {
-		if saveErr := statusbar.Save(c.dataDir, report); saveErr != nil {
+		if saveErr := statusbar.Save(usageDB, report); saveErr != nil {
 			c.logger.Warn("today: cache not written", "error", saveErr)
 		}
 		return report, nil
 	}
-	if errors.Is(err, statusbar.ErrUnauthorized) {
-		return statusbar.Report{}, err
-	}
-	if cached, ok := statusbar.Load(c.dataDir, project); ok {
+	if cached, ok := statusbar.Load(usageDB, project); ok {
 		c.logger.Warn("today: serving cached figure", "error", err)
 		return cached, nil
 	}
@@ -410,11 +418,17 @@ func (c *Client) Sync(ctx context.Context, options SyncOptions) error {
 		Out:          io.Discard,
 	}
 
+	ingest := func() error {
+		err := app.Ingest()
+		c.housekeep(usageDB)
+		return err
+	}
+
 	// Without a key there is nothing to drain into, so the scan runs alone and
 	// its events wait in the queue for a run that has one.
 	if settings.APIKey == "" {
 		c.logger.Debug("skip upload; API key is not configured")
-		return c.withDataLock(app.Ingest)
+		return c.withDataLock(ingest)
 	}
 
 	scanDone := make(chan struct{})
@@ -428,7 +442,7 @@ func (c *Client) Sync(ctx context.Context, options SyncOptions) error {
 		// Ingestion mutates shared local state and runs under the data lock;
 		// the drain talks to the network and holds no lock, so a slow upload
 		// never makes another process's ingestion wait.
-		scanErr = c.withDataLock(app.Ingest)
+		scanErr = c.withDataLock(ingest)
 	}()
 
 	go func() {
@@ -554,7 +568,42 @@ func (c *Client) Scan(options SyncOptions) error {
 		ProviderDirs: providerDirs,
 		Out:          io.Discard,
 	}
-	return c.withDataLock(app.Ingest)
+	return c.withDataLock(func() error {
+		err := app.Ingest()
+		c.housekeep(usageDB)
+		return err
+	})
+}
+
+const (
+	housekeepKey      = "housekeep"
+	housekeepInterval = 24 * time.Hour
+)
+
+// housekeep keeps the data directory from growing without bound: once a day
+// it drops events older than the retention period, gives the space they held
+// back to the disk, and removes files an older binary left behind. It rides
+// on the scan because every front-end runs one, and under the scan's data
+// lock so no other process is ingesting meanwhile.
+//
+// Nothing here can fail a sync. A step that fails is logged and tried again
+// tomorrow — a file held open on Windows, a database another process is
+// writing to this second.
+func (c *Client) housekeep(usageDB *usagedb.DB) {
+	due, err := usageDB.Due(housekeepKey, housekeepInterval)
+	if err != nil || !due {
+		return
+	}
+	pruned, err := usageDB.Prune(time.Now().Add(-usagedb.Retention))
+	if err != nil {
+		c.logger.Warn("housekeeping: prune failed", "error", err)
+	}
+	compacted, err := usageDB.Compact()
+	if err != nil {
+		c.logger.Warn("housekeeping: compact failed", "error", err)
+	}
+	store.RemoveLegacyFiles(c.dataDir)
+	c.logger.Info("housekeeping finished", "pruned", pruned, "compacted", compacted)
 }
 
 // SendHeartbeat queues one activity sample, editor or app, and attempts upload.

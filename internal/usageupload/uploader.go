@@ -32,9 +32,6 @@ const (
 	// Larger batches reduce network round-trips and amortize HTTP overhead.
 	queueBatchSize = 5000
 
-	// uploadedRetention is how long uploaded events are kept before pruning.
-	uploadedRetention = 30 * 24 * time.Hour
-
 	// uploadLease is how long a claimed batch stays claimed.
 	//
 	// It must outlast a healthy upload, or a batch still being sent would be
@@ -149,7 +146,6 @@ func Upload(ctx context.Context, settings agent.Settings, events []usage.Entry) 
 // 3. Rejected                    - never retried (status stays rejected)
 // 4. Uploaded/Duplicate          - ignored (already processed)
 //
-// Uploaded events older than uploadedRetention are pruned before sending.
 // SyncPending continues until all pending+failed events are sent or an error occurs.
 func SyncPending(ctx context.Context, settings agent.Settings, db *usagedb.DB) error {
 	return syncPending(ctx, settings, db, 0)
@@ -167,10 +163,6 @@ func SyncPendingBatches(ctx context.Context, settings agent.Settings, db *usaged
 }
 
 func syncPending(ctx context.Context, settings agent.Settings, db *usagedb.DB, maxBatches int) error {
-	if _, err := db.PruneUploaded(time.Now().Add(-uploadedRetention)); err != nil {
-		return err
-	}
-
 	for sent := 0; maxBatches <= 0 || sent < maxBatches; sent++ {
 		// Claiming rather than reading marks this batch as ours, so a second
 		// uploader running at the same time takes a different one instead of

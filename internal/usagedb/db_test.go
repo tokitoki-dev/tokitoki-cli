@@ -160,7 +160,7 @@ func TestPendingEventsOrdersByTimestampAndHonorsLimit(t *testing.T) {
 	}
 }
 
-func TestPruneUploadedKeepsRecentAndQueuedEvents(t *testing.T) {
+func TestPruneKeepsRecentAndQueuedEvents(t *testing.T) {
 	db := openTestDB(t)
 
 	if _, err := db.InsertEvents([]usage.Entry{testUsageEntry("event-a"), testUsageEntry("event-b")}); err != nil {
@@ -170,8 +170,10 @@ func TestPruneUploadedKeepsRecentAndQueuedEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Nothing is old enough to prune yet.
-	pruned, err := db.PruneUploaded(time.Now().Add(-time.Hour))
+	// Age is when the event happened, not when it was uploaded: both
+	// happened after this cutoff, so nothing goes.
+	happened := testUsageEntry("event-a").Timestamp
+	pruned, err := db.Prune(happened.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +181,9 @@ func TestPruneUploadedKeepsRecentAndQueuedEvents(t *testing.T) {
 		t.Fatalf("pruned = %d, want 0", pruned)
 	}
 
-	// A cutoff in the future removes the uploaded event but not the queued one.
-	pruned, err = db.PruneUploaded(time.Now().Add(time.Hour))
+	// Past the cutoff, the uploaded event goes and the queued one stays: it
+	// has not been sent yet, however old it is.
+	pruned, err = db.Prune(happened.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +294,7 @@ func TestOpenRekeysCodexEventsToSemanticIDs(t *testing.T) {
 	}
 
 	// The rewritten payload must carry the new id so future uploads use it.
-	pruned, err := reopened.PruneUploaded(time.Now().Add(time.Hour))
+	pruned, err := reopened.Prune(time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
