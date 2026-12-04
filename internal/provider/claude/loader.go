@@ -24,7 +24,11 @@ import (
 var ErrNoDataDirs = errors.New("no valid Claude data directories found")
 
 type UsageEntry struct {
-	SessionID         *string      `json:"sessionId"`
+	SessionID *string `json:"sessionId"`
+	// RequestSessionID is the session that made the request, written on a
+	// line another session's file holds a copy of (a fork, a resume into a
+	// new file). Absent on a line the file's own session produced.
+	RequestSessionID  *string      `json:"requestSessionId"`
 	Timestamp         string       `json:"timestamp"`
 	Version           *string      `json:"version"`
 	Entrypoint        *string      `json:"entrypoint"`
@@ -523,6 +527,14 @@ func parseLine(line []byte, sessionID string) (entries []LoadedEntry) {
 	if !isValidEnvelope(data) {
 		return nil
 	}
+	// A forked session's file opens with a copy of its parent's lines, each
+	// rewritten to the fork's sessionId. The copy and the original share an
+	// event ID, so only one is stored — and which one depends on which file
+	// is read first. Naming the session that made the request keeps the
+	// attribution the same either way.
+	if data.RequestSessionID != nil && *data.RequestSessionID != "" {
+		sessionID = *data.RequestSessionID
+	}
 	base := baseEntry(data, timestamp, sessionID)
 
 	if mayBeEdit {
@@ -633,6 +645,7 @@ func promptOrigin(turnOrigin, text string) string {
 func decodeEnvelope(raw map[string]json.RawMessage) UsageEntry {
 	var data UsageEntry
 	decodeField(raw, "sessionId", &data.SessionID)
+	decodeField(raw, "requestSessionId", &data.RequestSessionID)
 	decodeField(raw, "timestamp", &data.Timestamp)
 	decodeField(raw, "version", &data.Version)
 	decodeField(raw, "entrypoint", &data.Entrypoint)

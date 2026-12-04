@@ -22,15 +22,30 @@ import (
 // messages own parts. Tokens live on the message, the working directory lives
 // on both the session and the message, and file edits live in the parts. All
 // three tables are read together because an entry needs all three.
+//
+// OpenCode 2 moved to new tables in the same file — session_v2 and
+// session_message — and left the old ones in place. A database upgraded from
+// 1.x holds its old sessions in both; one created by 2.x holds them only in
+// the new tables. Both sets are read, and a message present in both yields the
+// same entry ID, so it is stored once.
 type session struct {
 	directory string
 	version   string
 	model     string
+	// parentID is set on a session a subagent ran in.
+	parentID string
 }
 
+// message is one row of either message table. kind says what the row is: a
+// 1.x row is "user" or "assistant" (its role); a 2.x row is whatever
+// session_message.type says — user, assistant, idle, compaction, synthetic,
+// system, model-switched.
 type message struct {
 	id        string
 	sessionID string
+	kind      string
+	v2        bool
+	seq       int64
 	created   int64
 	data      map[string]any
 	parts     []map[string]any
@@ -145,17 +160,26 @@ func loadDatabase(path string) ([]usage.Entry, error) {
 
 	sessions := querySessions(db)
 	messages := queryMessages(db)
+	attachParts(db, messages)
+	// The old tables come first: where a message is in both, theirs is the
+	// copy that carries the parts, and so the file edits.
+	v2 := queryV2Messages(db)
+	attachV2Parts(db, v2)
+	messages = append(messages, v2...)
 	if len(messages) == 0 {
 		return nil, nil
 	}
-	attachParts(db, messages)
 
-	// Token counts on a message are the running context total, not that turn's
-	// cost, so each entry bills the growth since the previous message of the
-	// same session. Messages are ordered by creation time for that subtraction
-	// to mean anything.
+	// A session upgraded from 1.x has its messages in both tables under the
+	// same ids. One copy is enough, and the first is the old one.
 	bySession := make(map[string][]*message)
+	seen := make(map[string]bool, len(messages))
 	for _, message := range messages {
+		key := message.sessionID + "\x00" + message.id
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		bySession[message.sessionID] = append(bySession[message.sessionID], message)
 	}
 
@@ -164,6 +188,9 @@ func loadDatabase(path string) ([]usage.Entry, error) {
 		sort.SliceStable(sessionMessages, func(i, j int) bool {
 			if sessionMessages[i].created != sessionMessages[j].created {
 				return sessionMessages[i].created < sessionMessages[j].created
+			}
+			if sessionMessages[i].seq != sessionMessages[j].seq {
+				return sessionMessages[i].seq < sessionMessages[j].seq
 			}
 			return sessionMessages[i].id < sessionMessages[j].id
 		})
@@ -174,20 +201,53 @@ func loadDatabase(path string) ([]usage.Entry, error) {
 
 func querySessions(db *sql.DB) map[string]session {
 	sessions := make(map[string]session)
+	// session_v2 is OpenCode 2's table; a session it created is nowhere else.
+	for _, table := range []string{"session", "session_v2"} {
+		readSessions(db, table, sessions)
+	}
+	for _, table := range []string{"session", "session_v2"} {
+		readParents(db, table, sessions)
+	}
+	return sessions
+}
+
+// readParents marks the sessions a subagent ran in. The column is asked for
+// on its own so that a database without it still yields its sessions.
+func readParents(db *sql.DB, table string, sessions map[string]session) {
+	rows, err := db.Query(`SELECT id, parent_id FROM ` + table + ` WHERE parent_id IS NOT NULL AND parent_id != ''`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			continue
+		}
+		known := sessions[id]
+		known.parentID = parent
+		sessions[id] = known
+	}
+}
+
+func readSessions(db *sql.DB, table string, sessions map[string]session) {
 	// The model column arrived in a later OpenCode release. Asking for it on an
 	// older database fails the whole query, so fall back to the columns that
 	// have always been there rather than lose the directory too.
-	rows, err := db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), COALESCE(model, '') FROM session`)
+	rows, err := db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), COALESCE(model, '') FROM ` + table)
 	if err != nil {
-		rows, err = db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), '' FROM session`)
+		rows, err = db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), '' FROM ` + table)
 	}
 	if err != nil {
-		return sessions
+		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, directory, version, model string
 		if err := rows.Scan(&id, &directory, &version, &model); err != nil {
+			continue
+		}
+		if _, known := sessions[id]; known {
 			continue
 		}
 		// The session's model is stored as a JSON object, unlike the message's
@@ -202,7 +262,126 @@ func querySessions(db *sql.DB) map[string]session {
 			),
 		}
 	}
-	return sessions
+}
+
+// queryV2Messages reads OpenCode 2's session_message table.
+//
+// It is a log of everything that happened in a session — prompts, replies,
+// idle markers, compactions — and a row is a request exactly when it carries a
+// token block: the assistant rows, and the compaction rows, whose summary is a
+// request of its own. The other rows are kept too: a user row opens a prompt
+// and an idle row closes it.
+//
+// A forked session starts with a copy of its parent's rows under new message
+// ids, tokens and all, so the copies would be billed again as the fork's own
+// calls. session_v2.fork_boundary names the parent message the copy ran
+// through, and the copy keeps each row's seq, so everything at or before that
+// seq in the fork is left out. OpenCode does the same: the fork's session row
+// counts only what came after.
+func queryV2Messages(db *sql.DB) []*message {
+	rows, err := db.Query(`SELECT id, session_id, COALESCE(type, ''), COALESCE(seq, 0), COALESCE(time_created, 0), CAST(data AS TEXT) FROM session_message`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	type row struct {
+		id, sessionID, kind, data string
+		seq, created              int64
+	}
+	all := make([]row, 0)
+	seqByID := make(map[string]int64)
+	forkMarker := make(map[string]int64)
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.sessionID, &r.kind, &r.seq, &r.created, &r.data); err != nil {
+			continue
+		}
+		all = append(all, r)
+		seqByID[r.id] = r.seq
+		if r.kind == "synthetic" {
+			if seq, seen := forkMarker[r.sessionID]; !seen || r.seq < seq {
+				forkMarker[r.sessionID] = r.seq
+			}
+		}
+	}
+
+	copiedThrough := make(map[string]int64)
+	if forks, err := db.Query(`SELECT id, COALESCE(CAST(fork_boundary AS TEXT), '') FROM session_v2 WHERE fork_session_id IS NOT NULL AND fork_session_id != ''`); err == nil {
+		defer forks.Close()
+		for forks.Next() {
+			var id, boundary string
+			if err := forks.Scan(&id, &boundary); err != nil {
+				continue
+			}
+			messageID := agentdata.StringField(agentdata.DecodeJSONObjectString(boundary), "messageID")
+			if seq, ok := seqByID[messageID]; ok {
+				copiedThrough[id] = seq
+			} else if seq, ok := forkMarker[id]; ok {
+				// The parent was deleted. The fork writes a marker row
+				// between the copies and its own messages.
+				copiedThrough[id] = seq - 1
+			}
+		}
+	}
+
+	messages := make([]*message, 0)
+	for _, r := range all {
+		if through, forked := copiedThrough[r.sessionID]; forked && r.seq <= through {
+			continue
+		}
+		record := agentdata.DecodeJSONObjectString(r.data)
+		if record == nil {
+			continue
+		}
+		messages = append(messages, &message{
+			id:        r.id,
+			sessionID: r.sessionID,
+			kind:      r.kind,
+			v2:        true,
+			seq:       r.seq,
+			created:   r.created,
+			data:      record,
+		})
+	}
+	return messages
+}
+
+// attachV2Parts hangs OpenCode 2's session_part rows on their messages: the
+// tool calls, in the order the model made them. A message copied over from
+// 1.x has no rows there — its parts sit inside the message itself, under
+// "content", in the same shape.
+func attachV2Parts(db *sql.DB, messages []*message) {
+	byID := make(map[string]*message, len(messages))
+	for _, message := range messages {
+		byID[message.id] = message
+	}
+	if rows, err := db.Query(`SELECT message_id, CAST(data AS TEXT) FROM session_part ORDER BY message_id ASC, ordinal ASC`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var messageID, data string
+			if err := rows.Scan(&messageID, &data); err != nil {
+				continue
+			}
+			target := byID[messageID]
+			record := agentdata.DecodeJSONObjectString(data)
+			if target == nil || record == nil {
+				continue
+			}
+			target.parts = append(target.parts, record)
+		}
+	}
+	for _, message := range messages {
+		if len(message.parts) > 0 {
+			continue
+		}
+		content, _ := message.data["content"].([]any)
+		for _, raw := range content {
+			if part := agentdata.ObjectAt(raw); part != nil {
+				message.parts = append(message.parts, part)
+			}
+		}
+	}
 }
 
 func queryMessages(db *sql.DB) []*message {
@@ -226,6 +405,7 @@ func queryMessages(db *sql.DB) []*message {
 		messages = append(messages, &message{
 			id:        agentdata.FirstNonEmpty(agentdata.StringField(record, "id"), id),
 			sessionID: agentdata.FirstNonEmpty(agentdata.StringField(record, "sessionID"), sessionID),
+			kind:      agentdata.StringField(record, "role"),
 			created:   created,
 			data:      record,
 		})
@@ -263,36 +443,35 @@ func attachParts(db *sql.DB, messages []*message) {
 	}
 }
 
+// sessionEntries turns one session's rows into events: a call for each row
+// that reports tokens, the two halves of each tool it ran, and the two halves
+// of each prompt.
 func sessionEntries(source string, session session, messages []*message) []usage.Entry {
 	entries := make([]usage.Entry, 0, len(messages))
-	var previous usage.TokenUsage
 	for _, message := range messages {
-		// User messages carry an all-zero token block. Letting one reset the
-		// running counters would make the next assistant message look like a
-		// fresh session and bill it for the whole context again.
-		reported := tokens(message.data)
-		if !usageprovider.NonZero(reported) {
-			continue
-		}
-		billed, ok := billTokens(reported, previous)
-		previous = reported
+		entry, ok := newEntry(source, session, message, usage.TokenUsage{})
 		if !ok {
 			continue
 		}
-		entry, ok := newEntry(source, session, message, billed)
-		if !ok {
-			continue
+		// A tool ran whether or not its request was ever billed — an
+		// interrupted reply reports no tokens and still ran its tools.
+		entries = append(entries, toolEntries(entry, message)...)
+		if billed, ok := billTokens(tokens(message.data)); ok {
+			entry.Usage = billed
+			entries = append(entries, entry)
 		}
-		entries = append(entries, entry)
 	}
-	return entries
+	return append(entries, promptEntries(source, session, messages)...)
 }
 
 // tokens reads a message's token block exactly as OpenCode wrote it.
-// The fields do not all mean the same thing: input and the cache counters are
-// running context totals that grow with every turn, while output and reasoning
-// are what the model produced on this turn alone. billTokens is what
-// turns this mixture into one turn's cost.
+//
+// Every field is what that one request cost. An assistant message is one
+// request — a turn that calls tools is several messages — and the whole
+// context is sent, and paid for, on each of them, mostly at the cache-read
+// rate. That is why input and cache.read stay large from message to message:
+// they are not running totals. OpenCode's own session row, which it shows the
+// user as the session's usage, is the plain sum of its messages' blocks.
 func tokens(record map[string]any) usage.TokenUsage {
 	block := agentdata.ObjectAt(record["tokens"])
 	if block == nil {
@@ -308,31 +487,13 @@ func tokens(record map[string]any) usage.TokenUsage {
 	}
 }
 
-// billTokens charges a message for one turn: the growth of the running
-// counters plus the per-turn counters as reported. The message's own "total"
-// field is deliberately ignored — it sums the running counters, so it inherits
-// their whole history and is not this turn's cost.
-func billTokens(reported, previous usage.TokenUsage) (usage.TokenUsage, bool) {
-	billed := usage.TokenUsage{
-		InputTokens:              growth(reported.InputTokens, previous.InputTokens),
-		CacheCreationInputTokens: growth(reported.CacheCreationInputTokens, previous.CacheCreationInputTokens),
-		CacheReadInputTokens:     growth(reported.CacheReadInputTokens, previous.CacheReadInputTokens),
-		OutputTokens:             reported.OutputTokens,
-		ReasoningOutputTokens:    reported.ReasoningOutputTokens,
-	}
-	if !usageprovider.NonZero(billed) {
+// billTokens charges a message what it reports. A block of zeros is a user
+// message or a request still in flight, and is not a call.
+func billTokens(reported usage.TokenUsage) (usage.TokenUsage, bool) {
+	if !usageprovider.NonZero(reported) {
 		return usage.TokenUsage{}, false
 	}
-	return usageprovider.ApplyTotalFallback(billed, 0), true
-}
-
-// growth returns how much a running counter advanced. A counter that shrank
-// means the session was compacted or restarted, so the new value stands alone.
-func growth(current, previous uint64) uint64 {
-	if current <= previous {
-		return current
-	}
-	return current - previous
+	return usageprovider.ApplyTotalFallback(reported, 0), true
 }
 
 // modelName resolves which model answered a turn. OpenCode records it three
@@ -410,7 +571,7 @@ func languageCandidates(part map[string]any, cwd string) []langdetect.Candidate 
 	}
 	input := agentdata.ObjectAt(state["input"])
 
-	switch tool := agentdata.StringField(part, "tool"); tool {
+	switch toolName(part) {
 	case "edit", "write", "patch", "apply_patch":
 		candidates := make([]langdetect.Candidate, 0)
 		for _, change := range partChanges(part, cwd) {
@@ -418,12 +579,12 @@ func languageCandidates(part map[string]any, cwd string) []langdetect.Candidate 
 		}
 		return candidates
 	case "read":
-		path := usage.ResolvePath(cwd, agentdata.StringField(input, "filePath"))
+		path := usage.ResolvePath(cwd, inputPath(input))
 		if path == "" {
 			return nil
 		}
 		return []langdetect.Candidate{{Path: path, Weight: readWeight}}
-	case "bash":
+	case "bash", "shell":
 		// A shell command names the files it runs against; they are a weak but
 		// real signal when a turn neither read nor wrote anything.
 		return pathCandidates(agentdata.StringField(input, "command"), textWeight)
@@ -459,7 +620,7 @@ func partChanges(part map[string]any, cwd string) []usage.FileChange {
 	input := agentdata.ObjectAt(state["input"])
 	metadata := agentdata.ObjectAt(state["metadata"])
 
-	switch agentdata.StringField(part, "tool") {
+	switch toolName(part) {
 	case "edit":
 		return editChanges(input, metadata, cwd)
 	case "write":
@@ -474,7 +635,17 @@ func partChanges(part map[string]any, cwd string) []usage.FileChange {
 // editChanges prefers the diff OpenCode computed. Without it the
 // replaced and replacing strings still bound the change.
 func editChanges(input, metadata map[string]any, cwd string) []usage.FileChange {
-	path := usage.ResolvePath(cwd, agentdata.StringField(input, "filePath"))
+	path := usage.ResolvePath(cwd, inputPath(input))
+
+	// OpenCode 2 lists what the edit did per file. An edit is one file, and
+	// the list names it relative to the working directory, so the path the
+	// tool was given is the better one.
+	if changes := listedChanges(metadata, cwd); len(changes) > 0 {
+		if len(changes) == 1 && path != "" {
+			changes[0].Path = path
+		}
+		return changes
+	}
 
 	if diff := agentdata.ObjectAt(metadata["filediff"]); diff != nil {
 		added := agentdata.UintField(diff, "additions")
@@ -500,7 +671,7 @@ func editChanges(input, metadata map[string]any, cwd string) []usage.FileChange 
 // added side is known.
 func writeChanges(input, metadata map[string]any, cwd string) []usage.FileChange {
 	path := usage.ResolvePath(cwd, agentdata.FirstNonEmpty(
-		agentdata.StringField(input, "filePath"),
+		inputPath(input),
 		agentdata.StringField(metadata, "filepath"),
 	))
 	if path == "" {
@@ -519,26 +690,8 @@ func writeChanges(input, metadata map[string]any, cwd string) []usage.FileChange
 // applyPatchChanges prefers the per-file summary OpenCode attaches and
 // falls back to counting the raw patch envelope itself.
 func applyPatchChanges(input, metadata map[string]any, cwd string) []usage.FileChange {
-	if files, ok := metadata["files"].([]any); ok && len(files) > 0 {
-		changes := make([]usage.FileChange, 0, len(files))
-		for _, raw := range files {
-			file := agentdata.ObjectAt(raw)
-			if file == nil {
-				continue
-			}
-			path := usage.ResolvePath(cwd, agentdata.FirstNonEmpty(agentdata.StringField(file, "filePath"), agentdata.StringField(file, "file")))
-			if path == "" {
-				continue
-			}
-			changes = append(changes, usage.FileChange{
-				Path:         path,
-				LinesAdded:   agentdata.UintField(file, "additions"),
-				LinesRemoved: agentdata.UintField(file, "deletions"),
-			})
-		}
-		if len(changes) > 0 {
-			return changes
-		}
+	if changes := listedChanges(metadata, cwd); len(changes) > 0 {
+		return changes
 	}
 
 	patchText := agentdata.FirstNonEmpty(
@@ -547,6 +700,39 @@ func applyPatchChanges(input, metadata map[string]any, cwd string) []usage.FileC
 		agentdata.StringField(metadata, "patch"),
 	)
 	return parsePatchEnvelope(patchText, cwd)
+}
+
+// listedChanges reads the per-file summary a tool attaches to its result.
+func listedChanges(metadata map[string]any, cwd string) []usage.FileChange {
+	files, _ := metadata["files"].([]any)
+	changes := make([]usage.FileChange, 0, len(files))
+	for _, raw := range files {
+		file := agentdata.ObjectAt(raw)
+		if file == nil {
+			continue
+		}
+		path := usage.ResolvePath(cwd, agentdata.FirstNonEmpty(agentdata.StringField(file, "filePath"), agentdata.StringField(file, "file")))
+		if path == "" {
+			continue
+		}
+		changes = append(changes, usage.FileChange{
+			Path:         path,
+			LinesAdded:   agentdata.UintField(file, "additions"),
+			LinesRemoved: agentdata.UintField(file, "deletions"),
+		})
+	}
+	return changes
+}
+
+// toolName is the tool a part ran: "tool" in 1.x, "name" in 2.x.
+func toolName(part map[string]any) string {
+	return agentdata.FirstNonEmpty(agentdata.StringField(part, "tool"), agentdata.StringField(part, "name"))
+}
+
+// inputPath is the file a tool was pointed at: "filePath" in 1.x, "path" in
+// 2.x.
+func inputPath(input map[string]any) string {
+	return agentdata.FirstNonEmpty(agentdata.StringField(input, "filePath"), agentdata.StringField(input, "path"))
 }
 
 // parsePatchEnvelope counts the added and removed lines of each file in
@@ -622,9 +808,7 @@ func loadLegacyFile(path string) ([]usage.Entry, error) {
 		data:      record,
 		parts:     readLegacyParts(path, agentdata.StringField(record, "id")),
 	}
-	// One file holds one message, so there is no predecessor to subtract from:
-	// billing against a zero baseline charges it for everything it reports.
-	tokens, ok := billTokens(tokens(record), usage.TokenUsage{})
+	tokens, ok := billTokens(tokens(record))
 	if !ok {
 		return nil, nil
 	}

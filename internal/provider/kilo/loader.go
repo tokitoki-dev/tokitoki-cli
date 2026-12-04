@@ -15,11 +15,10 @@ import (
 
 // Kilo's engine is a fork of OpenCode, so the layout is the same one SQLite
 // database: sessions own messages, messages own parts, tokens live on the
-// message and file edits live in the parts. The fork changed what the numbers
-// mean, though: a Kilo message reports what its one API request consumed, not
-// OpenCode's running context totals, so entries here bill each message as
-// reported with no subtraction. The session rows sum their messages' fields
-// verbatim, which is the fork's own word on that semantics.
+// message and file edits live in the parts. The numbers mean what they do in
+// OpenCode: a message reports what its one API request consumed, so entries
+// here bill each message as reported. The session rows sum their messages'
+// fields verbatim, which is the engine's own word on that semantics.
 //
 // The Kilo CLI and the Kilo VSCode extension run this same engine against
 // this same database, and no table records which of the two wrote a session.

@@ -160,7 +160,7 @@ func TestForwardsErrorLinesWithWhatLedUpToThem(t *testing.T) {
 		r.Header.Get("Authorization") != "Bearer tokitoki_key" || !strings.HasPrefix(r.Header.Get("User-Agent"), "tokitoki-cli/") {
 		t.Errorf("request = %s %v", r.URL.Path, r.Header)
 	}
-	if s.reports[0].MachineID == "" && s.reports[0].Platform == "" {
+	if s.reports[0].MachineID == "" {
 		t.Errorf("report does not identify the install: %+v", s.reports[0])
 	}
 

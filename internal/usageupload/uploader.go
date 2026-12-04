@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -51,10 +50,11 @@ type Payload struct {
 // DevicePayload labels which machine a batch came from. It is display metadata
 // only — event identity is the content hash in Event.ID, and the server dedupes
 // on (user, event id). Nothing here may affect whether an event is stored.
+//
+// The build that sent the batch — version, OS, architecture — is in the
+// User-Agent header, which is where the server reads it.
 type DevicePayload struct {
-	Name       string `json:"name,omitempty"`
-	Platform   string `json:"platform,omitempty"`
-	AppVersion string `json:"app_version,omitempty"`
+	Name string `json:"name,omitempty"`
 }
 
 type Event struct {
@@ -293,9 +293,7 @@ func uploadBatch(ctx context.Context, settings agent.Settings, events []usage.En
 	payload := Payload{
 		BatchID: "usage-" + time.Now().UTC().Format("20060102T150405.000000000Z"),
 		Device: DevicePayload{
-			Name:       DeviceName(settings),
-			Platform:   usage.NormalizeOS(runtime.GOOS),
-			AppVersion: buildinfo.Resolved(),
+			Name: DeviceName(settings),
 		},
 		Events: make([]Event, 0, len(events)),
 	}

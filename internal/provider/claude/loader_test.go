@@ -852,3 +852,29 @@ func keys[V any](m map[string]V) []string {
 	}
 	return out
 }
+
+// A forked session's file opens with its parent's lines, rewritten to the
+// fork's sessionId but still naming the session that made each request. Taken
+// from a real fork: the copied call belongs to the parent whichever file is
+// read first, and only the fork's own call belongs to the fork.
+func TestReadUsageFileAttributesForkedLinesToTheRequestingSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "projects", "W--repo", "e8d59191-dc5f-452d-bd82-c5ec3645ccac.jsonl")
+	mkdirAll(t, filepath.Dir(path))
+	writeFile(t, path, `{"timestamp":"2026-12-04T02:25:01.297Z","type":"assistant","cwd":"/repo","sessionId":"e8d59191-dc5f-452d-bd82-c5ec3645ccac","requestSessionId":"c6b9dfad-1e41-4c3e-a22b-6ec182374106","requestId":"req_1","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":14076,"cache_read_input_tokens":17643,"output_tokens":50}}}
+{"timestamp":"2026-12-04T02:25:06.689Z","type":"assistant","cwd":"/repo","sessionId":"e8d59191-dc5f-452d-bd82-c5ec3645ccac","requestId":"req_2","message":{"id":"msg-2","model":"claude-opus-5-5","usage":{"input_tokens":4,"cache_creation_input_tokens":26,"cache_read_input_tokens":31790,"output_tokens":6}}}
+`)
+
+	entries, err := ReadUsageFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("len(entries) = %d, want 2", len(entries))
+	}
+	if entries[0].SessionID != "c6b9dfad-1e41-4c3e-a22b-6ec182374106" {
+		t.Fatalf("copied line session = %q, want the parent's", entries[0].SessionID)
+	}
+	if entries[1].SessionID != "e8d59191-dc5f-452d-bd82-c5ec3645ccac" {
+		t.Fatalf("own line session = %q, want the fork's", entries[1].SessionID)
+	}
+}

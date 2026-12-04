@@ -233,7 +233,7 @@ func TestDeviceNameOverridesThenShortHostname(t *testing.T) {
 // No name means no name: the server records unknown, and is never told the
 // software's name in place of the machine's.
 func TestDevicePayloadOmitsEmptyName(t *testing.T) {
-	body, err := json.Marshal(Payload{Device: DevicePayload{Platform: "macOS"}})
+	body, err := json.Marshal(Payload{Device: DevicePayload{}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,14 +29,12 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
-	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
@@ -119,12 +117,11 @@ type event struct {
 	fingerprint string
 }
 
+// payload is one report. Which build sent it — the version, the OS, the
+// architecture — is in the User-Agent header, where the server reads it.
 type payload struct {
-	MachineID  string  `json:"machine_id"`
-	Platform   string  `json:"platform"`
-	Arch       string  `json:"arch"`
-	AppVersion string  `json:"app_version"`
-	Events     []event `json:"events"`
+	MachineID string  `json:"machine_id"`
+	Events    []event `json:"events"`
 }
 
 // Ship forwards the log's new Error lines. It returns an error for the caller
@@ -439,11 +436,8 @@ func scrubValue(value any, clean func(string) string) any {
 // is log lines and stack traces, which compress to about a tenth.
 func post(ctx context.Context, opts Options, events []event) error {
 	body, err := json.Marshal(payload{
-		MachineID:  machineid.ID(),
-		Platform:   usage.NormalizeOS(runtime.GOOS),
-		Arch:       runtime.GOARCH,
-		AppVersion: buildinfo.Resolved(),
-		Events:     events,
+		MachineID: machineid.ID(),
+		Events:    events,
 	})
 	if err != nil {
 		return err

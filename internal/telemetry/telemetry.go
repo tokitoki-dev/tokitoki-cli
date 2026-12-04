@@ -19,13 +19,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"runtime"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
-	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
@@ -38,12 +36,12 @@ const (
 	OptOutEnv = "TOKITOKI_NO_TELEMETRY"
 )
 
+// payload is what a ping says about the install. Which build it is — the
+// version, the OS, the architecture — is not here: the User-Agent header says
+// it on every request, and the server reads it from there.
 type payload struct {
-	MachineID  string `json:"machine_id"`
-	Platform   string `json:"platform"`
-	Arch       string `json:"arch"`
-	AppVersion string `json:"app_version"`
-	HasAPIKey  bool   `json:"has_api_key"`
+	MachineID string `json:"machine_id"`
+	HasAPIKey bool   `json:"has_api_key"`
 }
 
 // MaybePing reports this install at most once per pingInterval across
@@ -93,11 +91,8 @@ func ping(logger *slog.Logger, dir, baseURL string) {
 	hasKey := apiKey != ""
 
 	body, err := json.Marshal(payload{
-		MachineID:  machineid.ID(),
-		Platform:   usage.NormalizeOS(runtime.GOOS),
-		Arch:       runtime.GOARCH,
-		AppVersion: buildinfo.Resolved(),
-		HasAPIKey:  hasKey,
+		MachineID: machineid.ID(),
+		HasAPIKey: hasKey,
 	})
 	if err != nil {
 		return
