@@ -74,7 +74,7 @@ func TestOpenCodeBillsEachMessageAsReported(t *testing.T) {
 			{id: "msg-3", sessionID: "ses-1", created: 3000, data: `{"role":"assistant","modelID":"deepseek-v4.1-flash-free","tokens":{"total":12820,"input":272,"output":4,"reasoning":0,"cache":{"write":0,"read":12544}},"finish":"stop"}`},
 		}, nil)
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestOpenCodeIgnoresZeroTokenMessages(t *testing.T) {
 			{id: "msg-3", sessionID: "ses-1", created: 3000, data: `{"role":"assistant","modelID":"gpt-5","tokens":{"input":1200,"output":20}}`},
 		}, nil)
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestOpenCodeRestartsBillingAfterCompaction(t *testing.T) {
 			{id: "msg-2", sessionID: "ses-1", created: 2000, data: `{"role":"assistant","modelID":"gpt-5","tokens":{"input":300,"output":10}}`},
 		}, nil)
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestOpenCodeProjectComesFromMessageCwd(t *testing.T) {
 			{id: "msg-3", sessionID: "ses-2", created: 3000, data: `{"role":"assistant","modelID":"gpt-5","tokens":{"input":30,"output":5}}`},
 		}, nil)
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestOpenCodeCollectsFileChangesFromTools(t *testing.T) {
 			{id: "prt-3", sessionID: "msg-1", data: `{"type":"tool","tool":"apply_patch","state":{"status":"completed","metadata":{"files":[{"filePath":"/abs/other.go","additions":2,"deletions":2}]}}}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestOpenCodeIgnoresSnapshotPatchParts(t *testing.T) {
 			{id: "prt-1", sessionID: "msg-1", data: `{"type":"patch","hash":"deadbeef","files":["/repo/demo/.DS_Store"]}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestOpenCodeSkipsIncompleteToolCalls(t *testing.T) {
 			{id: "prt-2", sessionID: "msg-1", data: `{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"/repo/demo/b.go"}}}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestOpenCodeParsesPatchEnvelope(t *testing.T) {
 			{id: "prt-1", sessionID: "msg-1", data: `{"type":"tool","tool":"apply_patch","state":{"status":"completed","input":{"patchText":"` + patch + `"}}}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,18 +349,18 @@ func TestOpenCodeEntryIDSurvivesRelocation(t *testing.T) {
 		[]openCodeRow{{id: "ses-1", sessionID: "/elsewhere/demo"}},
 		[]openCodeRow{{id: "msg-1", sessionID: "ses-1", created: 1000, data: message}}, nil)
 
-	a, err := loadDatabase(first)
+	a, err := loadDatabase(OpenCode, first, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := loadDatabase(second)
+	b, err := loadDatabase(OpenCode, second, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a[0].ID != b[0].ID {
 		t.Fatalf("ids differ across databases: %q vs %q", a[0].ID, b[0].ID)
 	}
-	if a[0].ID != stableMessageID("msg-1") {
+	if a[0].ID != stableMessageID(OpenCode, "msg-1") {
 		t.Fatalf("id = %q, want the message-keyed id", a[0].ID)
 	}
 }
@@ -380,7 +380,7 @@ func TestOpenCodeReadsEveryChannelDatabase(t *testing.T) {
 			}}, nil)
 	}
 
-	entries, err := loadRoot(root, nil)
+	entries, err := loadRoot(OpenCode, root, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestDetectsLanguageFromTouchedFiles(t *testing.T) {
 			{id: "prt-5", sessionID: "msg-3", data: `{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"echo hello"}}}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestOpenCodeReadsSessionsWithoutModelColumn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +483,7 @@ func TestOpenCodeFallsBackToSessionModel(t *testing.T) {
 			{id: "msg-2", sessionID: "ses-1", created: 2000, data: `{"role":"assistant","model":{"modelID":"gpt-5","providerID":"openai"},"tokens":{"input":20,"output":5}}`},
 		}, nil)
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +592,7 @@ func TestOpenCodeReadsV2SessionsAndSkipsForkCopies(t *testing.T) {
 			{"msg-own", "ses-fork", "assistant", 43, v2Own},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ func TestOpenCodeSkipsForkCopiesWhenParentIsGone(t *testing.T) {
 			{"msg-own", "ses-fork", "assistant", 43, v2Own},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +658,7 @@ func TestOpenCodeMergesMigratedSessionsAndBillsCompaction(t *testing.T) {
 			{"msg-new-compact", "ses-new", "compaction", 52, `{"status":"completed","model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode"},"summary":"...","tokens":{"input":1024,"output":323,"reasoning":0,"cache":{"read":10240,"write":0}}}`},
 		})
 
-	entries, err := loadEntries([]string{path}, nil)
+	entries, err := loadEntries(OpenCode, []string{path}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

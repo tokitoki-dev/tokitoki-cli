@@ -90,6 +90,15 @@ const (
 
 	// ProviderWorkbuddy identifies WorkBuddy usage files.
 	ProviderWorkbuddy Provider = "workbuddy"
+
+	// ProviderAntigravity identifies Google Antigravity conversations: the
+	// desktop app, the IDE and the CLI.
+	ProviderAntigravity Provider = "antigravity"
+
+	// ProviderCursor identifies the Cursor desktop app's conversations. The
+	// app is sold as Grok Build since late 2026 and keeps its data where
+	// Cursor did.
+	ProviderCursor Provider = "cursor"
 )
 
 var (
@@ -141,7 +150,12 @@ type Heartbeat struct {
 	// Category is what the time went to: an editor's activity (coding when
 	// empty, debugging, …), or the category an app declares for itself
 	// (LSApplicationCategoryType), reported as is.
-	Category  string
+	Category string
+	// Plugin is who reported the heartbeat, after what it came from:
+	// "<host>/<host version> <plugin>/<plugin version>" — "Visual Studio
+	// Code/1.105.0 tokitoki-vscode/0.4.2", "Slack/4.41.105
+	// tokitoki-macos/0.1.9". The host's version becomes the event's
+	// ProviderVersion; a string shaped otherwise gives none.
 	Plugin    string
 	Timestamp time.Time
 
@@ -630,9 +644,8 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 		Client:     cmp.Or(strings.TrimSpace(heartbeat.Client), strings.TrimSpace(heartbeat.Editor)),
 		Category:   strings.TrimSpace(heartbeat.Category),
 		Raw:        map[string]any{"plugin": strings.TrimSpace(heartbeat.Plugin)},
-	}
-	if sourceType == usage.SourceTypeIDE {
-		entry.ProviderVersion = editorVersion(heartbeat.Plugin)
+		// The editor's or the app's own version, never the reporter's.
+		ProviderVersion: hostVersion(heartbeat.Plugin),
 	}
 	switch sourceType {
 	case usage.SourceTypeIDE:
@@ -795,10 +808,15 @@ func DefaultProviderDirs() map[Provider][]string {
 	if err != nil {
 		return nil
 	}
+	// The Copilot CLI keeps its data wherever COPILOT_HOME says, when set.
+	copilot := []string{filepath.Join(home, ".copilot")}
+	if custom := strings.TrimSpace(os.Getenv("COPILOT_HOME")); custom != "" && custom != copilot[0] {
+		copilot = append(copilot, custom)
+	}
 	return map[Provider][]string{
 		ProviderClaude:   {filepath.Join(home, ".claude")},
 		ProviderCodex:    {filepath.Join(home, ".codex")},
-		ProviderCopilot:  {filepath.Join(home, ".copilot")},
+		ProviderCopilot:  copilot,
 		ProviderGemini:   {filepath.Join(home, ".gemini", "tmp")},
 		ProviderKimi:     {filepath.Join(home, ".kimi"), filepath.Join(home, ".kimi-code")},
 		ProviderQwen:     {filepath.Join(home, ".qwen")},
@@ -821,15 +839,28 @@ func DefaultProviderDirs() map[Provider][]string {
 			filepath.Join(home, ".local", "share", "Block", "goose", "sessions", "sessions.db"),
 		},
 		ProviderWorkbuddy: {filepath.Join(home, ".workbuddy")},
+		// Every Antigravity product keeps a directory of its own next to
+		// Gemini CLI's; the provider finds them under this one.
+		ProviderAntigravity: {
+			filepath.Join(home, ".gemini"),
+			filepath.Join(home, ".config", "antigravity"),
+		},
+		// The app's global storage, where each platform puts it.
+		ProviderCursor: {
+			filepath.Join(home, ".config", "Cursor", "User", "globalStorage"),
+			filepath.Join(home, "Library", "Application Support", "Cursor", "User", "globalStorage"),
+			filepath.Join(home, "AppData", "Roaming", "Cursor", "User", "globalStorage"),
+		},
 	}
 }
 
-// editorVersion reads the editor's own version out of the string every editor
-// plugin identifies itself with: "<editor>/<editor version> <plugin>/<plugin
-// version>", e.g. "Visual Studio Code/1.105.0 tokitoki-vscode/0.4.2". The
-// editor's name may hold spaces; its version does not. Empty when the string
+// hostVersion reads the version of what a heartbeat came from — the editor,
+// or the app in front — out of the string its reporter identifies itself
+// with: "<host>/<host version> <plugin>/<plugin version>", e.g. "Visual Studio
+// Code/1.105.0 tokitoki-vscode/0.4.2" or "Slack/4.41.105 tokitoki-macos/0.1.9".
+// The host's name may hold spaces; its version does not. Empty when the string
 // is shaped any other way — a version is reported, never guessed.
-func editorVersion(plugin string) string {
+func hostVersion(plugin string) string {
 	plugin = strings.TrimSpace(plugin)
 	cut := strings.LastIndex(plugin, " ")
 	if cut < 0 {

@@ -69,7 +69,7 @@ func TestOpenCodeV1ToolsAndPrompts(t *testing.T) {
 			{id: "p6", sessionID: "msg-u3", data: `{"type":"compaction","auto":false}`},
 		})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestOpenCodeV2ToolsPromptsAndFileChanges(t *testing.T) {
 		{"msg-a1", 3, `{"type":"tool","id":"toolu_shell","name":"shell","state":{"status":"completed","input":{"command":"wc -l calc.py","workdir":"/repo/demo"},"metadata":{"status":"completed","exit":0}},"time":{"created":1796355537365,"ran":1796355537792,"completed":1796355538143}}`},
 	})
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestOpenCodeSubagentSessionEmitsNoPrompts(t *testing.T) {
 	}
 	db.Close()
 
-	entries, err := loadDatabase(path)
+	entries, err := loadDatabase(OpenCode, path, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestOpenCodeMigratedSessionEmitsEventsOnce(t *testing.T) {
 			{"msg-a1", "ses", "assistant", 1, `{"time":{"created":1796354811000,"completed":1796354813000},"model":{"id":"m","providerID":"p"},"finish":"stop","content":[{"type":"tool","id":"call_read","name":"read","state":{"status":"completed","input":{"path":"/repo/demo/a.go"}}}],"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}`},
 		})
 
-	entries, err := loadEntries([]string{path}, nil)
+	entries, err := loadEntries(OpenCode, []string{path}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

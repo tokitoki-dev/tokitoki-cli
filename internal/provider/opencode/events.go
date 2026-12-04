@@ -36,11 +36,11 @@ import (
 // and client of the row it came from, under an id of its own, with no tokens
 // and no file changes — the call that made it carries those.
 func eventEntry(from usage.Entry, kind, id string, at time.Time) usage.Entry {
-	entry := usageprovider.BaseEntry(usage.ProviderOpenCode, at, from.Project, from.ProjectPath, from.SessionID, "", from.Client, usage.TokenUsage{})
+	entry := usageprovider.BaseEntry(from.Provider, at, from.Project, from.ProjectPath, from.SessionID, "", from.Client, usage.TokenUsage{})
 	entry.EventKind = kind
 	// The session is part of the id: OpenCode passes on whatever call id the
 	// model's provider issued, and some issue the same short ids every time.
-	entry.ID = usage.StableID(string(usage.ProviderOpenCode), kind, from.SessionID, id)
+	entry.ID = usage.StableID(string(from.Provider), kind, from.SessionID, id)
 	entry.SourceFile = from.SourceFile
 	entry.ProviderVersion = from.ProviderVersion
 	return entry
@@ -126,7 +126,7 @@ func messageTime(message *message, field string) (time.Time, bool) {
 
 // promptEntries reads a session's prompts. messages are in the order they
 // happened.
-func promptEntries(source string, session session, messages []*message) []usage.Entry {
+func promptEntries(e Engine, source string, session session, messages []*message) []usage.Entry {
 	if session.parentID != "" {
 		return nil
 	}
@@ -153,7 +153,7 @@ func promptEntries(source string, session session, messages []*message) []usage.
 		if !ok {
 			continue
 		}
-		base, ok := newEntry(source, session, message, usage.TokenUsage{})
+		base, ok := newEntry(e, source, session, message, usage.TokenUsage{})
 		if !ok {
 			continue
 		}

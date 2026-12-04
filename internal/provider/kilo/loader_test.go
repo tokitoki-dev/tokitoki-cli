@@ -60,7 +60,15 @@ func loadKilo(t *testing.T, path string) []usage.Entry {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return entries
+	// These tests are about the calls; the prompts and tools the same rows
+	// yield are tested in events_test.go.
+	calls := make([]usage.Entry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.EventKind == usage.EventKindAPICall || entry.EventKind == "" {
+			calls = append(calls, entry)
+		}
+	}
+	return calls
 }
 
 // TestKiloBillsEachMessageAsReported pins down the token semantics that set

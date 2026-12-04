@@ -258,3 +258,25 @@ func TestEventCarriesGitRemote(t *testing.T) {
 		}
 	}
 }
+
+func TestEventCarriesEffortBesideTheModel(t *testing.T) {
+	body, err := json.Marshal(convertEvent(usage.Entry{ID: "e", Model: "claude-sonnet-5-5-low", ReasoningEffort: "low"}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(body, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent["model"] != "claude-sonnet-5-5-low" || sent["reasoning_effort"] != "low" {
+		t.Errorf("sent model %v and effort %v; the name goes as recorded, the level beside it", sent["model"], sent["reasoning_effort"])
+	}
+
+	body, err = json.Marshal(convertEvent(usage.Entry{ID: "e", Model: "gpt-6.2-sol"}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "reasoning_effort") {
+		t.Errorf("an event with no level sent one: %s", body)
+	}
+}

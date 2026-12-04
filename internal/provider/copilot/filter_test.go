@@ -31,3 +31,27 @@ func TestFileFilterSkipsRejectedFiles(t *testing.T) {
 		t.Fatalf("filter saw %#v, want the session file", rejected)
 	}
 }
+
+// TestStoreWithNewWALRowsIsRescanned proves a store whose main file is
+// unchanged is still read when its write-ahead log has changed: a CLI left
+// running keeps its newest rows there.
+func TestStoreWithNewWALRowsIsRescanned(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := writeStoreFixture(t, dir)
+	providertest.WriteFile(t, dbPath+"-wal", "")
+
+	scan := func(changed map[string]bool) int {
+		entries, err := Provider{}.WithPaths([]string{dir}).(Provider).
+			WithFileFilter(func(candidate string) bool { return changed[candidate] }).Entries()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	if got := scan(map[string]bool{}); got != 0 {
+		t.Fatalf("entries = %d, want 0 when neither file changed", got)
+	}
+	if got := scan(map[string]bool{dbPath + "-wal": true}); got != 1 {
+		t.Fatalf("entries = %d, want the store's row when only the log changed", got)
+	}
+}

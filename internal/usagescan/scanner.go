@@ -9,13 +9,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/project"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/amp"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/antigravity"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/claude"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/codebuff"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/codex"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/copilot"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/cursor"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/droid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/gemini"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/goose"
@@ -72,6 +75,8 @@ func DefaultProviders() []usageprovider.Provider {
 		opencode.Provider{},
 		goose.Provider{},
 		workbuddy.Provider{},
+		antigravity.Provider{},
+		cursor.Provider{},
 	}
 }
 
@@ -166,6 +171,7 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 		return s.scanStreaming(streamer, scanned)
 	}
 	pending := make(map[string]usagedb.FileState)
+	started := time.Now()
 	if filterable, ok := configured.(filterConfiguredProvider); ok && scanned != nil {
 		configured = filterable.WithFileFilter(func(path string) bool {
 			info, err := os.Stat(path)
@@ -176,9 +182,14 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 			if previous, ok := scanned[path]; ok && unchanged(previous, state) {
 				return false
 			}
-			pending[path] = state
+			if settled(info.ModTime(), started) {
+				pending[path] = state
+			}
 			return true
 		})
+	}
+	if seekable, ok := configured.(cursorConfiguredProvider); ok && scanned != nil {
+		configured = seekable.WithRowCursors(tableCursors{scanned: scanned, pending: pending})
 	}
 	entries, err := configured.Entries()
 	if err != nil {
@@ -194,7 +205,9 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 		return result, err
 	}
 	// The stat snapshots were taken before parsing, so a write that lands
-	// mid-scan still changes the stored state and forces a re-scan.
+	// mid-scan still changes the stored state and forces a re-scan. The table
+	// cursors ride along in the same write: a cursor that moved without its
+	// events being stored would skip them for good.
 	if err := s.db.UpsertScannedFiles(pending); err != nil {
 		return result, err
 	}
@@ -211,6 +224,26 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 // offset behind its size while still being unchanged.
 func unchanged(previous, current usagedb.FileState) bool {
 	return previous.Size == current.Size && previous.MtimeNS == current.MtimeNS
+}
+
+// unsettledFor is how long after a file's last write its size and mtime are
+// not yet taken as the measure of what it holds.
+const unsettledFor = 2 * time.Second
+
+// settled reports whether a file's stat can be recorded as "read up to
+// here". Size and mtime tell one state of a file from the next only when a
+// write changes one of them, and that is not a given: a database rewrites a
+// page without growing, and a filesystem stamps mtime on a clock that ticks —
+// every few milliseconds here, every second or two elsewhere. A write that
+// lands in the same tick as the one before it, after the scan has read the
+// file, leaves the stat exactly as recorded and would never be seen.
+//
+// So the stat of a file written within the last couple of seconds is not
+// recorded at all. The next scan finds the file changed whatever happened to
+// it, reads it again, and records it once it has been quiet long enough for
+// any further write to show.
+func settled(modified, scanStarted time.Time) bool {
+	return scanStarted.Sub(modified) >= unsettledFor
 }
 
 // fullyConsumed reports whether the recorded offset reached the end of the
@@ -416,6 +449,34 @@ type totalsProvider interface {
 // files the filter rejects. Providers without it are always fully scanned.
 type filterConfiguredProvider interface {
 	WithFileFilter(filter usage.FileFilter) usageprovider.Provider
+}
+
+// cursorConfiguredProvider is implemented by providers that read a database
+// and can pick a table up where the previous scan left it. Providers without
+// it read their databases whole.
+type cursorConfiguredProvider interface {
+	WithRowCursors(cursors usage.RowCursors) usageprovider.Provider
+}
+
+// tableCursors keeps table cursors in the scanned-files state, one row per
+// table next to the rows of the files: a table's row has the cursor where a
+// file's has its read offset, and no size or mtime of its own — the database
+// file and its write-ahead log have rows for those.
+type tableCursors struct {
+	scanned map[string]usagedb.FileState
+	pending map[string]usagedb.FileState
+}
+
+func (c tableCursors) Load(key string) (usage.RowCursor, bool) {
+	state, ok := c.scanned[key]
+	if !ok {
+		return usage.RowCursor{}, false
+	}
+	return usage.RowCursor{Position: state.Offset, Mark: state.Mark}, true
+}
+
+func (c tableCursors) Save(key string, cursor usage.RowCursor) {
+	c.pending[key] = usagedb.FileState{Offset: cursor.Position, Mark: cursor.Mark}
 }
 
 func providerWithPaths(provider usageprovider.Provider, paths []string) usageprovider.Provider {

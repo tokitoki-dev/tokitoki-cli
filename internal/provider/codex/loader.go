@@ -54,6 +54,9 @@ type sessionMetaPayload struct {
 type turnContextPayload struct {
 	CWD   string `json:"cwd"`
 	Model string `json:"model"`
+	// Effort is the reasoning level the turn's requests are made at. Absent
+	// from rollouts written before the CLI recorded it.
+	Effort *string `json:"effort"`
 }
 
 type eventPayload struct {
@@ -105,6 +108,9 @@ type usageRecord struct {
 	timestamp  time.Time
 	responseID string
 	usage      tokenUsagePayload
+	// effort is the level of the turn the response was made in. The record
+	// may not be billed until a later turn has begun at another level.
+	effort string
 }
 
 func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage.FileFilter) ([]usage.Entry, error) {
@@ -235,8 +241,11 @@ type fileState struct {
 	sessionID   string
 	projectPath string
 	model       string
-	language    string
-	client      string
+	// effort is the reasoning level of the turn in progress: each turn opens
+	// with a turn_context that says it, and the calls after it are made at it.
+	effort   string
+	language string
+	client   string
 	// version is the codex build that wrote the rollout (cli_version).
 	version string
 	// awaiting holds parsed patches keyed by call_id until their tool output
@@ -323,6 +332,12 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 		if strings.TrimSpace(payload.Model) != "" {
 			state.model = payload.Model
 		}
+		// A turn_context without the field says nothing about this turn, and
+		// the previous turn's level is not this one's.
+		state.effort = ""
+		if payload.Effort != nil {
+			state.effort = usage.NormalizeEffort(*payload.Effort)
+		}
 		return nil
 	case "token_usage_record":
 		var payload usageRecordPayload
@@ -336,7 +351,7 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 		// A second record while one still waits means no token_count came
 		// for the first: it is billed from the record itself.
 		entries := state.flushRecord()
-		state.record = &usageRecord{timestamp: timestamp, responseID: payload.ResponseID, usage: *payload.Usage}
+		state.record = &usageRecord{timestamp: timestamp, responseID: payload.ResponseID, usage: *payload.Usage, effort: state.effort}
 		return entries
 	case "event_msg":
 		var payload eventPayload
@@ -442,6 +457,7 @@ func (state *fileState) callEntry(timestamp time.Time, tokens tokenUsagePayload,
 		ProjectPath:     state.projectPath,
 		SessionID:       state.sessionID,
 		Model:           state.model,
+		ReasoningEffort: state.effort,
 		Language:        stateLanguage(state),
 		OS:              usage.NormalizeOS(runtime.GOOS),
 		Client:          state.client,
@@ -466,6 +482,7 @@ func (state *fileState) flushRecord() []usage.Entry {
 // recordEntry builds the api_call a token_usage_record is billed as.
 func (state *fileState) recordEntry(record *usageRecord) usage.Entry {
 	entry := state.callEntry(record.timestamp, record.usage, nil)
+	entry.ReasoningEffort = record.effort
 	if record.responseID != "" {
 		entry.ID = usage.StableID(string(usage.ProviderCodex), "response", record.responseID)
 	} else {

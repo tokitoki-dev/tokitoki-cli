@@ -88,6 +88,13 @@ func TestScanSkipsUnchangedFiles(t *testing.T) {
 		_ = db.Close()
 	})
 
+	// Written a while ago: a file written this instant is read again on the
+	// next scan whatever its stat says (see settled).
+	quiet := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(sessionFile, quiet, quiet); err != nil {
+		t.Fatal(err)
+	}
+
 	scanner := New(db)
 	dirs := map[usage.Provider][]string{usage.ProviderCodex: {codexDir}}
 
@@ -355,4 +362,141 @@ func (p *fakeProvider) WithPaths(paths []string) usageprovider.Provider {
 
 func (p *fakeProvider) Entries() ([]usage.Entry, error) {
 	return p.entries, nil
+}
+
+// cursorProvider reads a table that has grown to `rows` rows, from wherever
+// its cursor says the last scan stopped.
+type cursorProvider struct {
+	rows    int64
+	fail    bool
+	cursors usage.RowCursors
+	loaded  []usage.RowCursor
+}
+
+func (p *cursorProvider) Provider() usage.Provider { return usage.ProviderCopilot }
+
+func (p *cursorProvider) WithRowCursors(cursors usage.RowCursors) usageprovider.Provider {
+	p.cursors = cursors
+	return p
+}
+
+func (p *cursorProvider) Entries() ([]usage.Entry, error) {
+	previous, _ := p.cursors.Load("/agent/store.db#calls")
+	p.loaded = append(p.loaded, previous)
+	p.cursors.Save("/agent/store.db#calls", usage.RowCursor{Position: p.rows, Mark: fmt.Sprintf("row-%d", p.rows)})
+	if p.fail {
+		// No session: the store refuses a running total like this, which
+		// stands in for any insert that fails.
+		return []usage.Entry{{Provider: usage.ProviderCopilot}}, nil
+	}
+	return nil, nil
+}
+
+func (p *cursorProvider) ReportsRunningTotals() bool { return p.fail }
+
+// TestScanKeepsTableCursorsBetweenScans proves a provider is handed back the
+// cursor it saved — and only if the scan that saved it stored its events.
+func TestScanKeepsTableCursorsBetweenScans(t *testing.T) {
+	dir := t.TempDir()
+	db, err := usagedb.Open(filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	provider := &cursorProvider{rows: 4}
+	scanner := New(db, provider)
+	dirs := map[usage.Provider][]string{usage.ProviderCopilot: {dir}}
+
+	if _, err := scanner.Scan(dirs); err != nil {
+		t.Fatal(err)
+	}
+	provider.rows, provider.fail = 9, true
+	if _, err := scanner.Scan(dirs); err == nil {
+		t.Fatal("the failing scan reported no error")
+	}
+	provider.fail = false
+	if _, err := scanner.Scan(dirs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanner.Scan(dirs); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []usage.RowCursor{
+		{},                           // nothing saved yet
+		{Position: 4, Mark: "row-4"}, // what the first scan saved
+		{Position: 4, Mark: "row-4"}, // the failed scan's cursor was dropped
+		{Position: 9, Mark: "row-9"}, // the third scan's was kept
+	}
+	if len(provider.loaded) != len(want) {
+		t.Fatalf("scans = %d, want %d", len(provider.loaded), len(want))
+	}
+	for i := range want {
+		if provider.loaded[i] != want[i] {
+			t.Fatalf("scan %d was handed %+v, want %+v", i+1, provider.loaded[i], want[i])
+		}
+	}
+}
+
+// TestScanReadsAJustWrittenFileAgain proves a file is not marked as read
+// while it is still fresh from a write: a second write in the same tick of
+// the filesystem clock, to a file that does not grow, would otherwise leave
+// no trace of itself.
+func TestScanReadsAJustWrittenFileAgain(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "state.db")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := usagedb.Open(filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	provider := &filteredProvider{file: file}
+	scanner := New(db, provider)
+	dirs := map[usage.Provider][]string{usage.ProviderHermes: {dir}}
+	scan := func() {
+		t.Helper()
+		if _, err := scanner.Scan(dirs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scan()
+	scan()
+	quiet := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(file, quiet, quiet); err != nil {
+		t.Fatal(err)
+	}
+	scan()
+	scan()
+
+	want := []bool{true, true, true, false}
+	for i := range want {
+		if provider.changed[i] != want[i] {
+			t.Fatalf("scan %d: changed = %v, want %v (all: %v)", i+1, provider.changed[i], want[i], provider.changed)
+		}
+	}
+}
+
+// filteredProvider asks the scanner's filter about one file on every scan.
+type filteredProvider struct {
+	file    string
+	filter  usage.FileFilter
+	changed []bool
+}
+
+func (p *filteredProvider) Provider() usage.Provider { return usage.ProviderHermes }
+
+func (p *filteredProvider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider {
+	p.filter = filter
+	return p
+}
+
+func (p *filteredProvider) Entries() ([]usage.Entry, error) {
+	p.changed = append(p.changed, p.filter(p.file))
+	return nil, nil
 }

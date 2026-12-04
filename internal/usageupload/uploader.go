@@ -81,6 +81,7 @@ type Event struct {
 	Project         string `json:"project"`
 	ProjectPathHash string `json:"project_path_hash,omitempty"`
 	Model           string `json:"model,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	Language        string `json:"language"`
 	OS              string `json:"os,omitempty"`
 	Client          string `json:"client,omitempty"`
@@ -403,6 +404,7 @@ func convertEvent(entry usage.Entry, zoneName string) Event {
 		Project:         entry.Project,
 		ProjectPathHash: hashProjectPath(entry.ProjectPath),
 		Model:           entry.Model,
+		ReasoningEffort: entry.ReasoningEffort,
 		// As queued: the queue already spells a missing language "Unknown".
 		Language:                   entry.Language,
 		OS:                         entry.OS,

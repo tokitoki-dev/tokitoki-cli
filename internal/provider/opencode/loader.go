@@ -34,6 +34,9 @@ type session struct {
 	model     string
 	// parentID is set on a session a subagent ran in.
 	parentID string
+	// created is when the session row was written, in milliseconds; 0 when
+	// the table does not say.
+	created int64
 }
 
 // message is one row of either message table. kind says what the row is: a
@@ -51,10 +54,40 @@ type message struct {
 	parts     []map[string]any
 }
 
-func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+// Engine is an agent built on OpenCode's engine. A fork keeps the database
+// layout and what its numbers mean, and changes the name of the file and the
+// agent the events belong to; everything else here is read the same way.
+type Engine struct {
+	// Provider is the agent the events are filed under. It is also the
+	// namespace of their ids, so the same message id in two agents' databases
+	// is two events.
+	Provider usage.Provider
+	// Client is the agent's name as events show it.
+	Client string
+	// Database is what the database file's name begins with.
+	Database string
+	// legacyFiles says the agent once kept a JSON file per message.
+	legacyFiles bool
+}
+
+var (
+	// OpenCode is OpenCode itself.
+	OpenCode = Engine{Provider: usage.ProviderOpenCode, Client: "OpenCode", Database: "opencode", legacyFiles: true}
+	// Kilo is the Kilo CLI and the Kilo VS Code extension, which run one
+	// engine against one database; no table says which of the two wrote a
+	// session, so both are the one agent.
+	Kilo = Engine{Provider: usage.ProviderKilo, Client: "Kilo", Database: "kilo"}
+)
+
+// Entries loads the agent's entries from its data roots.
+func (e Engine) Entries(paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	return loadEntries(e, paths, filter, cursors)
+}
+
+func loadEntries(e Engine, paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
 	entriesByID := make(map[string]usage.Entry)
 	for _, root := range paths {
-		rootEntries, err := loadRoot(root, filter)
+		rootEntries, err := loadRoot(e, root, filter, cursors)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +108,7 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	return entries, nil
 }
 
-func loadRoot(root string, filter usage.FileFilter) ([]usage.Entry, error) {
+func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
 	info, err := os.Stat(root)
 	if err != nil {
 		return nil, nil
@@ -83,17 +116,19 @@ func loadRoot(root string, filter usage.FileFilter) ([]usage.Entry, error) {
 	if !info.IsDir() {
 		switch strings.ToLower(filepath.Ext(root)) {
 		case ".db":
-			return loadDatabase(root)
+			return loadDatabase(e, root, filter, cursors)
 		case ".json":
-			return loadLegacyFile(root)
+			if e.legacyFiles {
+				return loadLegacyFile(e, root)
+			}
 		}
 		return nil, nil
 	}
 
 	entries := make([]usage.Entry, 0)
 	seenIDs := make(map[string]bool)
-	for _, dbPath := range dbPaths(root) {
-		dbEntries, err := loadDatabase(dbPath)
+	for _, dbPath := range dbPaths(e, root) {
+		dbEntries, err := loadDatabase(e, dbPath, filter, cursors)
 		if err != nil {
 			return nil, err
 		}
@@ -105,6 +140,11 @@ func loadRoot(root string, filter usage.FileFilter) ([]usage.Entry, error) {
 		}
 	}
 
+	if !e.legacyFiles {
+		usageprovider.SortEntries(entries)
+		return entries, nil
+	}
+
 	// Older OpenCode releases wrote one JSON file per message instead of the
 	// database. Their users keep those files, so keep reading them.
 	files := agentdata.CollectExt(filepath.Join(root, "storage", "message"), ".json")
@@ -112,10 +152,10 @@ func loadRoot(root string, filter usage.FileFilter) ([]usage.Entry, error) {
 	files = agentdata.FilterFiles(files, filter)
 	for _, file := range files {
 		stem := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
-		if seenIDs[stableMessageID(stem)] {
+		if seenIDs[stableMessageID(e, stem)] {
 			continue
 		}
-		legacy, err := loadLegacyFile(file)
+		legacy, err := loadLegacyFile(e, file)
 		if err != nil {
 			return nil, err
 		}
@@ -136,8 +176,8 @@ func loadRoot(root string, filter usage.FileFilter) ([]usage.Entry, error) {
 // dbPaths lists the databases in a data root. OpenCode ships release
 // channels side by side ("opencode.db", "opencode-nightly.db"), each a full
 // database of its own.
-func dbPaths(root string) []string {
-	matches, err := filepath.Glob(filepath.Join(root, "opencode*.db"))
+func dbPaths(e Engine, root string) []string {
+	matches, err := filepath.Glob(filepath.Join(root, e.Database+"*.db"))
 	if err != nil {
 		return nil
 	}
@@ -151,20 +191,41 @@ func dbPaths(root string) []string {
 	return paths
 }
 
-func loadDatabase(path string) ([]usage.Entry, error) {
+// contentTables are the tables a session's events are read from. OpenCode
+// writes a row when a message or a part begins and completes it in place —
+// the tokens of a reply arrive on a row that already exists — and stamps
+// every write in time_updated.
+var contentTables = []string{"message", "part", "session_message", "session_part"}
+
+// loadDatabase reads one database. With cursors it reads only the sessions
+// written to since the previous scan, each of them whole: a session's events
+// are worked out from all of its rows together — a prompt runs from one
+// message to another, a fork leaves out what it copied — so the session is
+// the smallest piece that can be read on its own. What such a session yields
+// again is ignored by its id.
+func loadDatabase(e Engine, path string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	// The write-ahead log counts as the database: OpenCode leaves its newest
+	// rows there for as long as it runs.
+	if cursors != nil && !agentdb.SQLiteChanged(path, filter) {
+		return nil, nil
+	}
 	db, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
 
+	scope := changedSessions(db, path, cursors)
+	if scope.Empty() {
+		return nil, nil
+	}
 	sessions := querySessions(db)
-	messages := queryMessages(db)
-	attachParts(db, messages)
+	messages := queryMessages(db, scope)
+	attachParts(db, messages, scope)
 	// The old tables come first: where a message is in both, theirs is the
 	// copy that carries the parts, and so the file edits.
-	v2 := queryV2Messages(db)
-	attachV2Parts(db, v2)
+	v2 := queryV2Messages(db, scope)
+	attachV2Parts(db, v2, scope)
 	messages = append(messages, v2...)
 	if len(messages) == 0 {
 		return nil, nil
@@ -177,6 +238,9 @@ func loadDatabase(path string) ([]usage.Entry, error) {
 	for _, message := range messages {
 		key := message.sessionID + "\x00" + message.id
 		if seen[key] {
+			continue
+		}
+		if copiedIntoFork(message, sessions[message.sessionID]) {
 			continue
 		}
 		seen[key] = true
@@ -194,9 +258,72 @@ func loadDatabase(path string) ([]usage.Entry, error) {
 			}
 			return sessionMessages[i].id < sessionMessages[j].id
 		})
-		entries = append(entries, sessionEntries(path, sessions[sessionID], sessionMessages)...)
+		entries = append(entries, sessionEntries(e, path, sessions[sessionID], sessionMessages)...)
 	}
 	return entries, nil
+}
+
+// copiedIntoFork reports whether a message of the old tables is a fork's copy
+// of one its parent made. Forking copies the parent's messages into the new
+// session under new ids — tokens, tools, prompts and all — and keeps the time
+// each was first written, so a message older than the session that holds it
+// was not made there. It is counted in the session it came from. (OpenCode 2
+// marks its copies another way; see queryV2Messages.)
+func copiedIntoFork(message *message, session session) bool {
+	return !message.v2 && session.created > 0 && message.created > 0 && message.created < session.created
+}
+
+// changedSessions names the sessions with a row written at or after each
+// table's cursor, and moves the cursors up to the latest write there now.
+// Without cursors, and for a table read for the first time, that is every
+// session the table has.
+//
+// A table that is there and cannot be asked — an OpenCode old enough to have
+// no time_updated, or no session_id on its parts — leaves no way to tell
+// what changed, nor to read one session's rows apart from the rest, so the
+// whole database is read as it always was.
+func changedSessions(db *sql.DB, path string, cursors usage.RowCursors) agentdb.Scope {
+	if cursors == nil {
+		return agentdb.Everything()
+	}
+	ids := make(map[string]bool)
+	for _, table := range contentTables {
+		if !agentdb.TableExists(db, table) {
+			continue
+		}
+		key := agentdb.CursorKey(path, table)
+		previous, _ := cursors.Load(key)
+		since, next, err := agentdb.Updated(db, table, "time_updated", "time_created", previous)
+		if err != nil {
+			return agentdb.Everything()
+		}
+		if next == (usage.RowCursor{}) {
+			// Nothing written to it yet.
+			continue
+		}
+		rows, err := db.Query(`SELECT DISTINCT session_id FROM `+table+` WHERE time_updated >= ? OR time_updated IS NULL`, since)
+		if err != nil {
+			return agentdb.Everything()
+		}
+		for rows.Next() {
+			var id sql.NullString
+			if rows.Scan(&id) == nil && id.Valid {
+				ids[id.String] = true
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return agentdb.Everything()
+		}
+		cursors.Save(key, next)
+	}
+	list := make([]string, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	sort.Strings(list)
+	return agentdb.Only(list)
 }
 
 func querySessions(db *sql.DB) map[string]session {
@@ -230,21 +357,37 @@ func readParents(db *sql.DB, table string, sessions map[string]session) {
 	}
 }
 
-func readSessions(db *sql.DB, table string, sessions map[string]session) {
-	// The model column arrived in a later OpenCode release. Asking for it on an
-	// older database fails the whole query, so fall back to the columns that
-	// have always been there rather than lose the directory too.
-	rows, err := db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), COALESCE(model, '') FROM ` + table)
-	if err != nil {
-		rows, err = db.Query(`SELECT id, COALESCE(directory, ''), COALESCE(version, ''), '' FROM ` + table)
+// firstTimestamp is known when it is set, and found otherwise.
+func firstTimestamp(known, found int64) int64 {
+	if known != 0 {
+		return known
 	}
+	return found
+}
+
+func readSessions(db *sql.DB, table string, sessions map[string]session) {
+	// The version and model columns arrived in later releases. Asking an older
+	// database for one fails the whole query, so each is asked for only where
+	// it is, rather than lose the directory with it.
+	optional := func(column string) string {
+		if agentdb.HasColumn(db, table, column) {
+			return `COALESCE(` + column + `, '')`
+		}
+		return `''`
+	}
+	created := `0`
+	if agentdb.HasColumn(db, table, "time_created") {
+		created = `COALESCE(time_created, 0)`
+	}
+	rows, err := db.Query(`SELECT id, COALESCE(directory, ''), ` + optional("version") + `, ` + optional("model") + `, ` + created + ` FROM ` + table)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, directory, version, model string
-		if err := rows.Scan(&id, &directory, &version, &model); err != nil {
+		var created int64
+		if err := rows.Scan(&id, &directory, &version, &model, &created); err != nil {
 			continue
 		}
 		// The session's model is stored as a JSON object, unlike the message's
@@ -262,6 +405,7 @@ func readSessions(db *sql.DB, table string, sessions map[string]session) {
 				agentdata.StringField(block, "modelID"),
 			),
 			parentID: known.parentID,
+			created:  firstTimestamp(known.created, created),
 		}
 	}
 }
@@ -280,13 +424,7 @@ func readSessions(db *sql.DB, table string, sessions map[string]session) {
 // through, and the copy keeps each row's seq, so everything at or before that
 // seq in the fork is left out. OpenCode does the same: the fork's session row
 // counts only what came after.
-func queryV2Messages(db *sql.DB) []*message {
-	rows, err := db.Query(`SELECT id, session_id, COALESCE(type, ''), COALESCE(seq, 0), COALESCE(time_created, 0), CAST(data AS TEXT) FROM session_message`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
+func queryV2Messages(db *sql.DB, scope agentdb.Scope) []*message {
 	type row struct {
 		id, sessionID, kind, data string
 		seq, created              int64
@@ -294,36 +432,55 @@ func queryV2Messages(db *sql.DB) []*message {
 	all := make([]row, 0)
 	seqByID := make(map[string]int64)
 	forkMarker := make(map[string]int64)
-	for rows.Next() {
+	read := make(map[string]bool)
+	err := scope.Each(db, `SELECT id, session_id, COALESCE(type, ''), COALESCE(seq, 0), COALESCE(time_created, 0), CAST(data AS TEXT) FROM session_message WHERE %s`, "session_id", func(rows *sql.Rows) {
 		var r row
 		if err := rows.Scan(&r.id, &r.sessionID, &r.kind, &r.seq, &r.created, &r.data); err != nil {
-			continue
+			return
 		}
 		all = append(all, r)
 		seqByID[r.id] = r.seq
+		read[r.sessionID] = true
 		if r.kind == "synthetic" {
 			if seq, seen := forkMarker[r.sessionID]; !seen || r.seq < seq {
 				forkMarker[r.sessionID] = r.seq
 			}
 		}
+	})
+	if err != nil {
+		return nil
 	}
 
-	copiedThrough := make(map[string]int64)
+	// Each fork being read, and the parent message its copy ran through.
+	type fork struct{ id, messageID string }
+	forked := make([]fork, 0)
 	if forks, err := db.Query(`SELECT id, COALESCE(CAST(fork_boundary AS TEXT), '') FROM session_v2 WHERE fork_session_id IS NOT NULL AND fork_session_id != ''`); err == nil {
-		defer forks.Close()
 		for forks.Next() {
 			var id, boundary string
-			if err := forks.Scan(&id, &boundary); err != nil {
+			if err := forks.Scan(&id, &boundary); err != nil || !read[id] {
 				continue
 			}
-			messageID := agentdata.StringField(agentdata.DecodeJSONObjectString(boundary), "messageID")
-			if seq, ok := seqByID[messageID]; ok {
-				copiedThrough[id] = seq
-			} else if seq, ok := forkMarker[id]; ok {
-				// The parent was deleted. The fork writes a marker row
-				// between the copies and its own messages.
-				copiedThrough[id] = seq - 1
+			forked = append(forked, fork{id: id, messageID: agentdata.StringField(agentdata.DecodeJSONObjectString(boundary), "messageID")})
+		}
+		forks.Close()
+	}
+	copiedThrough := make(map[string]int64)
+	for _, f := range forked {
+		seq, ok := seqByID[f.messageID]
+		if !ok && f.messageID != "" && !scope.All() {
+			// The parent is not among the sessions being read; its message
+			// is still in the table.
+			var found sql.NullInt64
+			if db.QueryRow(`SELECT seq FROM session_message WHERE id = ?`, f.messageID).Scan(&found) == nil && found.Valid {
+				seq, ok = found.Int64, true
 			}
+		}
+		if ok {
+			copiedThrough[f.id] = seq
+		} else if seq, ok := forkMarker[f.id]; ok {
+			// The parent was deleted. The fork writes a marker row
+			// between the copies and its own messages.
+			copiedThrough[f.id] = seq - 1
 		}
 	}
 
@@ -353,26 +510,23 @@ func queryV2Messages(db *sql.DB) []*message {
 // tool calls, in the order the model made them. A message copied over from
 // 1.x has no rows there — its parts sit inside the message itself, under
 // "content", in the same shape.
-func attachV2Parts(db *sql.DB, messages []*message) {
+func attachV2Parts(db *sql.DB, messages []*message, scope agentdb.Scope) {
 	byID := make(map[string]*message, len(messages))
 	for _, message := range messages {
 		byID[message.id] = message
 	}
-	if rows, err := db.Query(`SELECT message_id, CAST(data AS TEXT) FROM session_part ORDER BY message_id ASC, ordinal ASC`); err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var messageID, data string
-			if err := rows.Scan(&messageID, &data); err != nil {
-				continue
-			}
-			target := byID[messageID]
-			record := agentdata.DecodeJSONObjectString(data)
-			if target == nil || record == nil {
-				continue
-			}
-			target.parts = append(target.parts, record)
+	_ = scope.Each(db, `SELECT message_id, CAST(data AS TEXT) FROM session_part WHERE %s ORDER BY message_id ASC, ordinal ASC`, "session_id", func(rows *sql.Rows) {
+		var messageID, data string
+		if err := rows.Scan(&messageID, &data); err != nil {
+			return
 		}
-	}
+		target := byID[messageID]
+		record := agentdata.DecodeJSONObjectString(data)
+		if target == nil || record == nil {
+			return
+		}
+		target.parts = append(target.parts, record)
+	})
 	for _, message := range messages {
 		if len(message.parts) > 0 {
 			continue
@@ -386,23 +540,17 @@ func attachV2Parts(db *sql.DB, messages []*message) {
 	}
 }
 
-func queryMessages(db *sql.DB) []*message {
-	rows, err := db.Query(`SELECT id, session_id, time_created, CAST(data AS TEXT) FROM message`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
+func queryMessages(db *sql.DB, scope agentdb.Scope) []*message {
 	messages := make([]*message, 0)
-	for rows.Next() {
+	_ = scope.Each(db, `SELECT id, session_id, time_created, CAST(data AS TEXT) FROM message WHERE %s`, "session_id", func(rows *sql.Rows) {
 		var id, sessionID, data string
 		var created int64
 		if err := rows.Scan(&id, &sessionID, &created, &data); err != nil {
-			continue
+			return
 		}
 		record := agentdata.DecodeJSONObjectString(data)
 		if record == nil {
-			continue
+			return
 		}
 		messages = append(messages, &message{
 			id:        agentdata.FirstNonEmpty(agentdata.StringField(record, "id"), id),
@@ -411,47 +559,42 @@ func queryMessages(db *sql.DB) []*message {
 			created:   created,
 			data:      record,
 		})
-	}
+	})
 	return messages
 }
 
-func attachParts(db *sql.DB, messages []*message) {
+func attachParts(db *sql.DB, messages []*message, scope agentdb.Scope) {
 	byID := make(map[string][]*message, len(messages))
 	for _, message := range messages {
 		byID[message.id] = append(byID[message.id], message)
 	}
 
-	rows, err := db.Query(`SELECT message_id, CAST(data AS TEXT) FROM part ORDER BY time_created ASC, id ASC`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
+	_ = scope.Each(db, `SELECT message_id, CAST(data AS TEXT) FROM part WHERE %s ORDER BY time_created ASC, id ASC`, "session_id", func(rows *sql.Rows) {
 		var messageID, data string
 		if err := rows.Scan(&messageID, &data); err != nil {
-			continue
+			return
 		}
 		targets := byID[messageID]
 		if len(targets) == 0 {
-			continue
+			return
 		}
 		record := agentdata.DecodeJSONObjectString(data)
 		if record == nil {
-			continue
+			return
 		}
 		for _, target := range targets {
 			target.parts = append(target.parts, record)
 		}
-	}
+	})
 }
 
 // sessionEntries turns one session's rows into events: a call for each row
 // that reports tokens, the two halves of each tool it ran, and the two halves
 // of each prompt.
-func sessionEntries(source string, session session, messages []*message) []usage.Entry {
+func sessionEntries(e Engine, source string, session session, messages []*message) []usage.Entry {
 	entries := make([]usage.Entry, 0, len(messages))
 	for _, message := range messages {
-		entry, ok := newEntry(source, session, message, usage.TokenUsage{})
+		entry, ok := newEntry(e, source, session, message, usage.TokenUsage{})
 		if !ok {
 			continue
 		}
@@ -463,7 +606,7 @@ func sessionEntries(source string, session session, messages []*message) []usage
 			entries = append(entries, entry)
 		}
 	}
-	return append(entries, promptEntries(source, session, messages)...)
+	return append(entries, promptEntries(e, source, session, messages)...)
 }
 
 // tokens reads a message's token block exactly as OpenCode wrote it.
@@ -512,7 +655,22 @@ func modelName(record map[string]any, session session) string {
 	)
 }
 
-func newEntry(source string, session session, message *message, tokens usage.TokenUsage) (usage.Entry, bool) {
+// effortLevel is the reasoning level a message was answered at. OpenCode calls
+// it the model's variant: a 1.x assistant message carries it flat, a 2.x one
+// under "model". "default" is OpenCode's word for no variant chosen, which is
+// no level.
+func effortLevel(record map[string]any) string {
+	level := usage.NormalizeEffort(agentdata.FirstNonEmpty(
+		agentdata.StringField(record, "variant"),
+		agentdata.StringField(agentdata.ObjectAt(record["model"]), "variant"),
+	))
+	if level == "default" {
+		return ""
+	}
+	return level
+}
+
+func newEntry(e Engine, source string, session session, message *message, tokens usage.TokenUsage) (usage.Entry, bool) {
 	record := message.data
 	model := modelName(record, session)
 
@@ -534,12 +692,13 @@ func newEntry(source string, session session, message *message, tokens usage.Tok
 	}
 
 	sessionID := agentdata.FirstNonEmpty(message.sessionID, usage.UnknownProject)
-	entry := usageprovider.BaseEntry(usage.ProviderOpenCode, timestamp, project, projectPath, sessionID, model, "OpenCode", tokens)
+	entry := usageprovider.BaseEntry(e.Provider, timestamp, project, projectPath, sessionID, model, e.Client, tokens)
 	usageprovider.SetSource(&entry, source, 0, 0, 0)
 	// OpenCode stamps a session with the build that created it and nothing
 	// finer: a session carried on under a later build keeps the first one's.
 	entry.ProviderVersion = strings.TrimSpace(session.version)
-	entry.ID = stableMessageID(message.id)
+	entry.ReasoningEffort = effortLevel(record)
+	entry.ID = stableMessageID(e, message.id)
 	if entry.ID == "" {
 		entry.ID = usageprovider.StableEntryID(entry)
 	}
@@ -652,15 +811,8 @@ func editChanges(input, metadata map[string]any, cwd string) []usage.FileChange 
 		return changes
 	}
 
-	if diff := agentdata.ObjectAt(metadata["filediff"]); diff != nil {
-		added := agentdata.UintField(diff, "additions")
-		removed := agentdata.UintField(diff, "deletions")
-		if diffPath := agentdata.FirstNonEmpty(agentdata.StringField(diff, "filePath"), agentdata.StringField(diff, "file")); diffPath != "" {
-			path = usage.ResolvePath(cwd, diffPath)
-		}
-		if added != 0 || removed != 0 {
-			return []usage.FileChange{{Path: path, LinesAdded: added, LinesRemoved: removed}}
-		}
+	if change, ok := diffChange(metadata, path, cwd); ok {
+		return []usage.FileChange{change}
 	}
 
 	added := usage.CountLines(agentdata.StringField(input, "newString"))
@@ -674,6 +826,50 @@ func editChanges(input, metadata map[string]any, cwd string) []usage.FileChange 
 // writeChanges counts a write as adding its whole content. Overwriting
 // an existing file replaces lines this record does not describe, so only the
 // added side is known.
+// diffChange reads the diff the engine attaches to an edit or a write under
+// metadata.filediff: the line counts where it gives them, and otherwise the
+// unified diff itself, counted. path is the file the tool was given, used
+// when the diff names none.
+func diffChange(metadata map[string]any, path, cwd string) (usage.FileChange, bool) {
+	diff := agentdata.ObjectAt(metadata["filediff"])
+	if diff == nil {
+		return usage.FileChange{}, false
+	}
+	if diffPath := agentdata.FirstNonEmpty(agentdata.StringField(diff, "filePath"), agentdata.StringField(diff, "file")); diffPath != "" {
+		path = usage.ResolvePath(cwd, diffPath)
+	}
+	added := agentdata.UintField(diff, "additions")
+	removed := agentdata.UintField(diff, "deletions")
+	if added == 0 && removed == 0 {
+		var ok bool
+		if added, removed, ok = countUnifiedDiff(agentdata.StringField(diff, "patch")); !ok {
+			return usage.FileChange{}, false
+		}
+	}
+	if added == 0 && removed == 0 {
+		return usage.FileChange{}, false
+	}
+	return usage.FileChange{Path: path, LinesAdded: added, LinesRemoved: removed}, true
+}
+
+// countUnifiedDiff counts the added and removed lines of a unified diff, the
+// file header lines aside. ok is false for no diff at all.
+func countUnifiedDiff(patch string) (added, removed uint64, ok bool) {
+	if strings.TrimSpace(patch) == "" {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(patch, "\n") {
+		switch {
+		case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
+		case strings.HasPrefix(line, "+"):
+			added++
+		case strings.HasPrefix(line, "-"):
+			removed++
+		}
+	}
+	return added, removed, true
+}
+
 func writeChanges(input, metadata map[string]any, cwd string) []usage.FileChange {
 	path := usage.ResolvePath(cwd, agentdata.FirstNonEmpty(
 		inputPath(input),
@@ -683,9 +879,16 @@ func writeChanges(input, metadata map[string]any, cwd string) []usage.FileChange
 		return nil
 	}
 
-	// Every line of the written content is an added line. Overwriting also
-	// displaces the file's previous lines, but the old content is not recorded
-	// anywhere, so those stay uncounted rather than guessed at.
+	// The diff the engine attached is the whole of the change, the lines an
+	// overwrite displaced included.
+	if change, ok := diffChange(metadata, path, cwd); ok {
+		return []usage.FileChange{change}
+	}
+
+	// Without one, every line of the written content is an added line.
+	// Overwriting also displaces the file's previous lines, but the old
+	// content is not recorded anywhere, so those stay uncounted rather than
+	// guessed at.
 	return []usage.FileChange{{
 		Path:       path,
 		LinesAdded: usage.CountLines(agentdata.StringField(input, "content")),
@@ -795,7 +998,7 @@ func patchHeaderPath(line string) string {
 
 // loadLegacyFile reads one message from the pre-database storage layout,
 // where the message and its parts each lived in their own JSON file.
-func loadLegacyFile(path string) ([]usage.Entry, error) {
+func loadLegacyFile(e Engine, path string) ([]usage.Entry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -817,7 +1020,7 @@ func loadLegacyFile(path string) ([]usage.Entry, error) {
 	if !ok {
 		return nil, nil
 	}
-	entry, ok := newEntry(path, session{}, message, tokens)
+	entry, ok := newEntry(e, path, session{}, message, tokens)
 	if !ok {
 		return nil, nil
 	}
@@ -856,9 +1059,9 @@ func readLegacyParts(messagePath, messageID string) []map[string]any {
 // stableMessageID keys an entry to the message id OpenCode assigned.
 // The id travels with the message no matter which database file or storage
 // layout holds it, so re-ingesting the same message never double-counts.
-func stableMessageID(messageID string) string {
+func stableMessageID(e Engine, messageID string) string {
 	if strings.TrimSpace(messageID) == "" {
 		return ""
 	}
-	return usage.StableID("opencode", strings.TrimSpace(messageID))
+	return usage.StableID(string(e.Provider), strings.TrimSpace(messageID))
 }

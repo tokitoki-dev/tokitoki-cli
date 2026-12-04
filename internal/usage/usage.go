@@ -28,6 +28,12 @@ const (
 	ProviderOpenCode  Provider = "opencode"
 	ProviderGoose     Provider = "goose"
 	ProviderWorkbuddy Provider = "workbuddy"
+	// ProviderAntigravity is Google Antigravity — the desktop app, the IDE
+	// and the CLI that took over from Gemini CLI. They share one data format.
+	ProviderAntigravity Provider = "antigravity"
+	// ProviderCursor is the Cursor desktop app, which its maker renamed Grok
+	// Build in late 2026. The data kept Cursor's name, and so does the id.
+	ProviderCursor Provider = "cursor"
 )
 
 const UnknownLanguage = "Unknown"
@@ -143,6 +149,25 @@ func NormalizeProject(name string) string {
 // means the file's events are already ingested and parsing it again would be
 // wasted work. A nil FileFilter parses everything.
 type FileFilter func(path string) bool
+
+// RowCursor is where a scan stopped reading one database table. Position is
+// the last row id read, or the latest update time seen; Mark is a fingerprint
+// of something that must still be there for Position to mean what it did —
+// when the database has been replaced, the mark no longer matches and the
+// table is read from the start.
+type RowCursor struct {
+	Position int64
+	Mark     string
+}
+
+// RowCursors keeps one RowCursor per table across scans. A provider loads
+// the cursor a table was left at, and saves where it has now read up to; what
+// it saves is recorded only once the events of the scan are stored, so a scan
+// that fails reads the same rows again. A nil RowCursors reads everything.
+type RowCursors interface {
+	Load(key string) (RowCursor, bool)
+	Save(key string, cursor RowCursor)
+}
 
 type TokenUsage struct {
 	InputTokens              uint64 `json:"input_tokens"`
@@ -303,7 +328,14 @@ type Entry struct {
 	ProjectPath string    `json:"project_path,omitempty"`
 	SessionID   string    `json:"session_id,omitempty"`
 	Model       string    `json:"model,omitempty"`
-	Language    string    `json:"language"`
+	// ReasoningEffort is the level a request was made at — "low", "medium",
+	// "high" — as the agent records it, lower-cased. It stands beside Model
+	// and is never folded into it or cut out of it: Model stays exactly what
+	// the agent wrote, and agents do not agree on whether the level belongs
+	// in the name. Set on api_call events, and empty when the agent does not
+	// say (server migration 0084).
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Language        string `json:"language"`
 	// OS is the operating system of the machine that produced this entry,
 	// e.g. "macOS", "Windows", "Linux".
 	OS string `json:"os,omitempty"`
@@ -340,6 +372,14 @@ type Entry struct {
 	Tool *ToolCall `json:"tool,omitempty"`
 	// Prompt is set on prompt and prompt_end events, and only there.
 	Prompt *PromptTurn `json:"prompt,omitempty"`
+}
+
+// NormalizeEffort spells a reasoning level the one way events carry it: the
+// agent's own word, trimmed and lower-cased. Nothing is mapped or guessed —
+// "none" is a level a person chose and stays; an agent that names no level
+// gives the empty string.
+func NormalizeEffort(level string) string {
+	return strings.ToLower(strings.TrimSpace(level))
 }
 
 // NormalizeOS maps a Go runtime.GOOS value to a human-readable name.

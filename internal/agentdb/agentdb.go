@@ -116,6 +116,24 @@ func SqlFloat(value any) (float64, bool) {
 	}
 }
 
+// SQLiteChanged reports whether a database holds anything a scan has not
+// seen, asking filter about the file and about its write-ahead log. A
+// database in WAL mode takes its writes in "<path>-wal" and folds them into
+// the main file only at a checkpoint — which for an agent left running can be
+// hours away — so the main file's size and mtime alone say "unchanged" while
+// new rows are already readable. Both are asked, always, so the filter
+// records the state of each.
+func SQLiteChanged(path string, filter func(string) bool) bool {
+	if filter == nil {
+		return true
+	}
+	changed := filter(path)
+	if wal := path + "-wal"; ExistingSQLiteFile(wal) && filter(wal) {
+		changed = true
+	}
+	return changed
+}
+
 func ExistingSQLiteFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()

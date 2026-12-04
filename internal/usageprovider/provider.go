@@ -30,8 +30,9 @@ type Provider interface {
 // the WithPaths/WithFileFilter plumbing exist in one place instead of once per
 // provider.
 type Base struct {
-	paths  []string
-	filter usage.FileFilter
+	paths   []string
+	filter  usage.FileFilter
+	cursors usage.RowCursors
 }
 
 // NewBase returns a Base scanning the given data roots.
@@ -54,6 +55,16 @@ func (b Base) WithPathsSet(paths []string) Base {
 // WithFilterSet returns a copy that skips the source files filter rejects.
 func (b Base) WithFilterSet(filter usage.FileFilter) Base {
 	b.filter = filter
+	return b
+}
+
+// Cursors returns the table cursors, or nil when every row must be read.
+func (b Base) Cursors() usage.RowCursors { return b.cursors }
+
+// WithCursorsSet returns a copy that reads database tables from where
+// cursors says the previous scan stopped.
+func (b Base) WithCursorsSet(cursors usage.RowCursors) Base {
+	b.cursors = cursors
 	return b
 }
 

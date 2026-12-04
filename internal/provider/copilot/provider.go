@@ -26,9 +26,16 @@ func (p Provider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider
 	return p
 }
 
+// WithRowCursors returns a GitHub Copilot CLI provider that reads its usage
+// database from where the previous scan stopped.
+func (p Provider) WithRowCursors(cursors usage.RowCursors) usageprovider.Provider {
+	p.Base = p.WithCursorsSet(cursors)
+	return p
+}
+
 // Entries loads normalized GitHub Copilot CLI usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
-	entries, err := loadEntries(p.Paths(), p.Filter())
+	entries, err := loadEntries(p.Paths(), p.Filter(), p.Cursors())
 	if err != nil {
 		return nil, err
 	}

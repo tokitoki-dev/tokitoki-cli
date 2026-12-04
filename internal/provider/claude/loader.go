@@ -28,9 +28,13 @@ type UsageEntry struct {
 	// RequestSessionID is the session that made the request, written on a
 	// line another session's file holds a copy of (a fork, a resume into a
 	// new file). Absent on a line the file's own session produced.
-	RequestSessionID  *string      `json:"requestSessionId"`
-	Timestamp         string       `json:"timestamp"`
-	Version           *string      `json:"version"`
+	RequestSessionID *string `json:"requestSessionId"`
+	Timestamp        string  `json:"timestamp"`
+	Version          *string `json:"version"`
+	// Effort is the reasoning level the response was asked for; PerTurnEffort
+	// is the same level under the name some builds write instead.
+	Effort            *string      `json:"effort"`
+	PerTurnEffort     *string      `json:"perTurnEffort"`
 	Entrypoint        *string      `json:"entrypoint"`
 	CWD               *string      `json:"cwd"`
 	Message           UsageMessage `json:"message"`
@@ -178,6 +182,12 @@ func ConvertEntries(entries []LoadedEntry) []usage.Entry {
 		if entry.Data.Version != nil {
 			version = strings.TrimSpace(*entry.Data.Version)
 		}
+		// The level stands on the line of the response it was asked for, and
+		// only a call carries it.
+		effort := ""
+		if entry.Kind == usage.EventKindAPICall {
+			effort = lineEffort(entry.Data)
+		}
 		converted = append(converted, usage.Entry{
 			Provider:        usage.ProviderClaude,
 			ID:              entry.ID,
@@ -192,6 +202,7 @@ func ConvertEntries(entries []LoadedEntry) []usage.Entry {
 			ProjectPath:     entry.ProjectPath,
 			SessionID:       entry.SessionID,
 			Model:           entry.Model,
+			ReasoningEffort: effort,
 			Language:        usage.NormalizeLanguage(entry.Language),
 			OS:              usage.NormalizeOS(runtime.GOOS),
 			Client:          entry.Client,
@@ -645,6 +656,16 @@ func promptOrigin(turnOrigin, text string) string {
 	return ""
 }
 
+// lineEffort is the reasoning level a transcript line names, or "".
+func lineEffort(data UsageEntry) string {
+	for _, level := range []*string{data.Effort, data.PerTurnEffort} {
+		if level != nil && strings.TrimSpace(*level) != "" {
+			return usage.NormalizeEffort(*level)
+		}
+	}
+	return ""
+}
+
 // decodeEnvelope reads the line-level fields one at a time. Claude Code's
 // transcript schema changes often; a field that has taken on a new shape must
 // not discard the rest of a line that is otherwise perfectly usable.
@@ -654,6 +675,8 @@ func decodeEnvelope(raw map[string]json.RawMessage) UsageEntry {
 	decodeField(raw, "requestSessionId", &data.RequestSessionID)
 	decodeField(raw, "timestamp", &data.Timestamp)
 	decodeField(raw, "version", &data.Version)
+	decodeField(raw, "effort", &data.Effort)
+	decodeField(raw, "perTurnEffort", &data.PerTurnEffort)
 	decodeField(raw, "entrypoint", &data.Entrypoint)
 	decodeField(raw, "cwd", &data.CWD)
 	decodeField(raw, "requestId", &data.RequestID)

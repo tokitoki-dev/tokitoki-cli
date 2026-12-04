@@ -456,11 +456,40 @@ func TestSendHeartbeatQueuesAnAppAsItsOwnSource(t *testing.T) {
 	if len(entry.Raw) != 1 || entry.Raw["plugin"] != "tokitoki-macos/0.2.0" {
 		t.Fatalf("raw = %v, want the plugin alone", entry.Raw)
 	}
+	// A plugin string with no app half names no version — and the
+	// reporter's own is never taken for the app's.
+	if entry.ProviderVersion != "" {
+		t.Fatalf("provider version = %q, want none", entry.ProviderVersion)
+	}
 	// One formula for every heartbeat; an app's entity and write flag are
 	// simply empty in it.
 	want := usage.StableID("app", "com.microsoft.VSCode", "", at.Format(time.RFC3339Nano), "false")
 	if entry.ID != want {
 		t.Fatalf("id = %q, want %q", entry.ID, want)
+	}
+}
+
+// An app's version travels the way an editor's does: as the host half of
+// the plugin string. It does not enter the key — the same app at the same
+// instant is one heartbeat whichever version it was.
+func TestSendHeartbeatReportsTheAppsVersion(t *testing.T) {
+	at := time.Date(2026, 10, 16, 9, 30, 0, 0, time.UTC)
+	entry := pendingOne(t, Heartbeat{
+		SourceType: usage.SourceTypeApp,
+		Provider:   "com.tinyspeck.slackmacgap",
+		Client:     "Slack",
+		Plugin:     "Slack/4.41.105 tokitoki-macos/0.1.9",
+		Timestamp:  at,
+	})
+	if entry.ProviderVersion != "4.41.105" {
+		t.Fatalf("provider version = %q, want the app's 4.41.105", entry.ProviderVersion)
+	}
+	if entry.Raw["plugin"] != "Slack/4.41.105 tokitoki-macos/0.1.9" {
+		t.Fatalf("raw plugin = %v, want the string as sent", entry.Raw["plugin"])
+	}
+	want := usage.StableID("app", "com.tinyspeck.slackmacgap", "", at.Format(time.RFC3339Nano), "false")
+	if entry.ID != want {
+		t.Fatalf("id = %q, want the version-free key %q", entry.ID, want)
 	}
 }
 
@@ -507,21 +536,26 @@ func TestSendHeartbeatRefusesWhatItCannotName(t *testing.T) {
 	}
 }
 
-// The editor's version is the one a heartbeat reports; the plugin's is who
-// reported it, and stays out.
-func TestEditorVersionComesFromThePluginString(t *testing.T) {
+// The editor's or the app's version is the one a heartbeat reports; the
+// plugin's is who reported it, and stays out.
+func TestHostVersionComesFromThePluginString(t *testing.T) {
 	for plugin, want := range map[string]string{
 		"Visual Studio Code/1.105.0 tokitoki-vscode/0.4.2": "1.105.0",
 		"IntelliJ IDEA/2026.2.1 tokitoki-jetbrains/0.3.0":  "2026.2.1",
 		"vim/9.1 tokitoki-vim/0.2.0":                       "9.1",
+		"Slack/4.41.105 tokitoki-macos/0.1.9":              "4.41.105",
+		"Google Chrome/131.0.6778.86 tokitoki-macos/0.1.9": "131.0.6778.86",
+		"AC/DC/1.0 tokitoki-macos/0.1.9":                   "1.0",
+		"Example/1.0 (beta) tokitoki-macos/0.1.9":          "",
+		"tokitoki-macos/0.1.9":                             "",
 		"  Cursor/2.3.0  tokitoki-vscode/0.4.2 ":           "2.3.0",
 		"tokitoki-vscode/0.4.2":                            "",
 		"Visual Studio Code tokitoki-vscode/0.4.2":         "",
 		"Editor/unknown tokitoki-vscode/0.4.2":             "",
 		"":                                                 "",
 	} {
-		if got := editorVersion(plugin); got != want {
-			t.Errorf("editorVersion(%q) = %q, want %q", plugin, got, want)
+		if got := hostVersion(plugin); got != want {
+			t.Errorf("hostVersion(%q) = %q, want %q", plugin, got, want)
 		}
 	}
 }

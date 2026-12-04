@@ -1163,6 +1163,10 @@ App heartbeat (--source-type app):
   --client NAME                 The app's name as a person sees it
   --category TYPE               The category the app declares for itself
                                 (LSApplicationCategoryType)
+  --plugin STRING               "App/VERSION reporter/VERSION", e.g.
+                                "Slack/4.41.105 tokitoki-macos/0.1.9"; the
+                                app's version is read from it, as an
+                                editor's is from an editor plugin's
   The editor options above do not apply: an app heartbeat has no file.
 
 Both:
@@ -1170,7 +1174,9 @@ Both:
   --provider ID, --client NAME  What produced it and its name; for an editor
                                 they override what --editor sets
   --time SECONDS                Unix time of the activity (default: now)
-  --plugin STRING               Reporting client and its version
+  --plugin STRING               What it came from and its version, then the
+                                reporting plugin and its: "Visual Studio
+                                Code/1.105.0 tokitoki-vscode/0.4.2"
 
 Project:
   Editor heartbeats only. First match wins:

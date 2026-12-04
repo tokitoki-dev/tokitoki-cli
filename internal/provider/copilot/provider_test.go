@@ -9,7 +9,9 @@ import (
 )
 
 // TestLoadsEntry is the GitHub Copilot CLI smoke test: a minimal fixture must produce
-// exactly one entry with the expected identity and token counts.
+// exactly one entry with the expected identity and token counts. The span's
+// input includes the cache reads and writes and its output includes the
+// reasoning, so the buckets come out disjoint and sum to input + output.
 func TestLoadsEntry(t *testing.T) {
 	entries, err := func() ([]usage.Entry, error) {
 		dir := t.TempDir()
@@ -24,12 +26,12 @@ func TestLoadsEntry(t *testing.T) {
 		SessionID: "conv-1",
 		Project:   "copilot",
 		Tokens: usage.TokenUsage{
-			InputTokens:              19329,
-			OutputTokens:             281,
+			InputTokens:              19304,
+			OutputTokens:             153,
 			CacheCreationInputTokens: 25,
 			CacheReadInputTokens:     123,
 			ReasoningOutputTokens:    128,
-			TotalTokens:              19886,
+			TotalTokens:              19733,
 		},
 	})
 }

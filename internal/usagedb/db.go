@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS scanned_files (
 	path     TEXT PRIMARY KEY,
 	size     INTEGER NOT NULL,
 	mtime_ns INTEGER NOT NULL,
-	offset   INTEGER NOT NULL DEFAULT 0
+	offset   INTEGER NOT NULL DEFAULT 0,
+	mark     TEXT
 );
 CREATE TABLE IF NOT EXISTS session_totals (
 	provider   TEXT NOT NULL,
@@ -91,6 +92,12 @@ type FileState struct {
 	// means parse from the beginning — the correct default both for files
 	// never seen before and for rows written by versions predating resume.
 	Offset int64
+
+	// Mark is set only on the rows that stand for a database table rather
+	// than a file (path "<database>#<table>"). There Offset is the cursor —
+	// the last row read — and Mark fingerprints what must still be in the
+	// table for that cursor to hold; see usage.RowCursor.
+	Mark string
 }
 
 type DB struct {
@@ -195,7 +202,10 @@ func stampVersion(db *sql.DB) error {
 // Version 8 takes in the state an older binary kept as files (see
 // importLegacyFiles). Everything that reads that state reads the meta table
 // and nothing else, so this is the one place the files are ever looked at.
-const eventSchemaVersion = 8
+//
+// Version 9 adds scanned_files.mark, for the rows that track a database table
+// instead of a file. Existing rows are files and have none.
+const eventSchemaVersion = 9
 
 func migrate(db *sql.DB, dataDir string) error {
 	var version int
@@ -229,6 +239,11 @@ func migrate(db *sql.DB, dataDir string) error {
 	}
 	if version < 8 {
 		if err := importLegacyFiles(db, dataDir); err != nil {
+			return err
+		}
+	}
+	if version < 9 {
+		if err := addColumn(db, `ALTER TABLE scanned_files ADD COLUMN mark TEXT`); err != nil {
 			return err
 		}
 	}
@@ -497,7 +512,7 @@ func (s *DB) InsertGrowth(totals []usage.Entry) (int, error) {
 
 // ScannedFiles returns the stat snapshot of every file recorded as scanned.
 func (s *DB) ScannedFiles() (map[string]FileState, error) {
-	rows, err := s.db.Query(`SELECT path, size, mtime_ns, offset FROM scanned_files`)
+	rows, err := s.db.Query(`SELECT path, size, mtime_ns, offset, COALESCE(mark, '') FROM scanned_files`)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +522,7 @@ func (s *DB) ScannedFiles() (map[string]FileState, error) {
 	for rows.Next() {
 		var path string
 		var state FileState
-		if err := rows.Scan(&path, &state.Size, &state.MtimeNS, &state.Offset); err != nil {
+		if err := rows.Scan(&path, &state.Size, &state.MtimeNS, &state.Offset, &state.Mark); err != nil {
 			return nil, err
 		}
 		states[path] = state
@@ -528,18 +543,25 @@ func (s *DB) UpsertScannedFiles(states map[string]FileState) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO scanned_files (path, size, mtime_ns, offset) VALUES (?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO scanned_files (path, size, mtime_ns, offset, mark) VALUES (?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
 	for path, state := range states {
-		if _, err := stmt.Exec(path, state.Size, state.MtimeNS, state.Offset); err != nil {
+		if _, err := stmt.Exec(path, state.Size, state.MtimeNS, state.Offset, nullIfEmpty(state.Mark)); err != nil {
 			return fmt.Errorf("save scanned file %q: %w", path, err)
 		}
 	}
 	return tx.Commit()
+}
+
+func nullIfEmpty(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 // PendingEvents returns events due for upload at now, newest first. A limit

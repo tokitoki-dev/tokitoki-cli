@@ -14,11 +14,17 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 )
 
-func loadEntries(paths []string) ([]usage.Entry, error) {
+func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
 	dbPaths := dbPaths(paths)
 	entries := make([]usage.Entry, 0)
 	seen := make(map[string]bool)
 	for _, dbPath := range dbPaths {
+		// Every row is a session's running total, so there is no reading
+		// part of the table — but a database nobody wrote to has no total
+		// that moved.
+		if !agentdb.SQLiteChanged(dbPath, filter) {
+			continue
+		}
 		dbEntries, err := loadDatabase(dbPath)
 		if err != nil {
 			return nil, err

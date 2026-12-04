@@ -379,6 +379,47 @@ func TestOpenAddsScannedFilesOffsetToLegacyDatabase(t *testing.T) {
 	}
 }
 
+// A database from before table cursors gains the mark column and keeps every
+// file it had already recorded: the upgrade must not cost a full re-read.
+func TestOpenAddsScannedFilesMarkAndKeepsFileStates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`
+		ALTER TABLE scanned_files DROP COLUMN mark;
+		INSERT INTO scanned_files (path, size, mtime_ns, offset) VALUES ('/tmp/a.jsonl', 42, 7, 40);
+		PRAGMA user_version = 8;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	table := "/agent/store.db#calls"
+	if err := db.UpsertScannedFiles(map[string]FileState{table: {Offset: 9, Mark: "abc"}}); err != nil {
+		t.Fatal(err)
+	}
+	states, err := db.ScannedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := states["/tmp/a.jsonl"]; got != (FileState{Size: 42, MtimeNS: 7, Offset: 40}) {
+		t.Fatalf("file state after the upgrade = %+v, want it kept as it was", got)
+	}
+	if got := states[table]; got != (FileState{Offset: 9, Mark: "abc"}) {
+		t.Fatalf("table cursor = %+v, want position 9 marked abc", got)
+	}
+}
+
 // Two uploaders running at once must take different batches, not the same one.
 func TestClaimEventsGivesEachCallerADistinctBatch(t *testing.T) {
 	db := openTestDB(t)

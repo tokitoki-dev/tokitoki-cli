@@ -65,35 +65,27 @@ func isSessionStateFile(path string) bool {
 	return strings.Contains(filepath.ToSlash(path), "/session-state/")
 }
 
-func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+func loadEntries(paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
 	roots := resolveDataRoots(paths)
 
-	storeEvents := make([]storeEvent, 0)
-	storeSessions := make(map[string]storeSession)
-	for _, dbPath := range roots.storeDBs {
-		if !agentdb.ExistingSQLiteFile(dbPath) {
-			continue
-		}
-		if filter != nil && !filter(dbPath) {
-			continue
-		}
-		events, sessions, err := loadStoreDatabase(dbPath)
-		if err != nil {
-			return nil, err
-		}
-		storeEvents = append(storeEvents, events...)
-		for id, session := range sessions {
-			storeSessions[id] = session
+	// What is new in the store: the sessions with rows past each database's
+	// cursor.
+	stores := openStores(roots.storeDBs, filter, cursors)
+	defer closeStores(stores)
+	fresh := make(map[string]bool)
+	for _, opened := range stores {
+		for _, sessionID := range opened.freshSessions() {
+			fresh[sessionID] = true
 		}
 	}
 
-	contexts := loadSessionContexts(roots.stateDirs, filter)
-	entries := buildStoreEntries(storeEvents, storeSessions, contexts)
+	// A transcript is read when it changed, and also when its session has new
+	// rows: the rows take their CLI version, file changes and language from
+	// it, whether or not it was written to since the last scan.
+	contexts := loadSessionContexts(roots.stateDirs, filter, fresh)
 
-	// The OpenTelemetry export from older CLI versions. Entries the store
-	// already accounts for are dropped: a CLI that writes both sources
-	// records the same API call twice.
-	seen := storeFingerprints(storeEvents)
+	// The OpenTelemetry export, read before the store is consulted so that
+	// the sessions it names are among those looked up.
 	files := make([]string, 0)
 	for _, root := range roots.otelDirs {
 		for _, file := range agentdata.CollectExt(root, ".jsonl") {
@@ -107,20 +99,102 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	}
 	sort.Strings(files)
 	files = agentdata.FilterFiles(agentdata.UniqueStrings(files), filter)
+	exported := make([]usage.Entry, 0)
 	for _, file := range files {
 		fileEntries, err := parseOTELFile(file)
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range fileEntries {
-			if seen.matches(entry.SessionID, entry.Model, entry.Usage, entry.Timestamp) {
-				continue
-			}
-			entries = append(entries, entry)
+		exported = append(exported, fileEntries...)
+	}
+
+	// Everything the store holds for the sessions in play, old rows included:
+	// they are what tells a transcript's usage record, or an exported span,
+	// that the call is already counted.
+	scope := sessionsInPlay(fresh, contexts, exported, filter == nil && cursors == nil)
+	recorded := make([]storeEvent, 0)
+	storeSessions := make(map[string]storeSession)
+	if !scope.Empty() {
+		for _, opened := range stores {
+			recorded = append(recorded, opened.eventsOf(scope)...)
+			opened.sessionsOf(scope, storeSessions)
 		}
+	}
+
+	// A session with new rows is emitted whole, the rows already ingested
+	// along with the new ones. What its transcript says — which files a call
+	// changed, in what language — is handed to the call it follows, and with
+	// only the new calls to choose from, an edit made under an old call would
+	// be handed to a new one and counted a second time. The old rows come out
+	// under the ids they have, and are ignored.
+	seen := storeFingerprints(recorded)
+	// Calls only a transcript recorded: the store is missing, was reset, or
+	// the CLI predates it.
+	// Matching them also hands a store row the reasoning level its transcript
+	// record names where the row has none, so the rows are picked after it.
+	transcriptOnly := transcriptEvents(contexts, seen, roots.stateDirs)
+	storeEvents := make([]storeEvent, 0)
+	for _, event := range recorded {
+		if fresh[event.sessionID] {
+			storeEvents = append(storeEvents, event)
+		}
+	}
+	storeEvents = append(storeEvents, transcriptOnly...)
+	// A session's entries must be in time order for its transcript's evidence
+	// to find the call each piece follows.
+	sort.SliceStable(storeEvents, func(i, j int) bool {
+		return storeEvents[i].timestamp.Before(storeEvents[j].timestamp)
+	})
+	entries := buildStoreEntries(storeEvents, storeSessions, contexts)
+	entries = append(entries, sessionEventEntries(contexts, storeSessions)...)
+
+	// Exported entries the store or a transcript already accounts for are
+	// dropped: a CLI that writes several sources records the same API call in
+	// each.
+	seen = storeFingerprints(append(recorded, transcriptOnly...))
+	for _, entry := range exported {
+		if seen.take(entry.SessionID, entry.Model, entry.Usage, entry.Timestamp) {
+			continue
+		}
+		entries = append(entries, entry)
 	}
 	usageprovider.SortEntries(entries)
 	return entries, nil
+}
+
+// sessionsInPlay is the sessions this scan says anything about: those with
+// new rows, those whose transcript is being read — and the sessions such a
+// transcript copied records from — and those an exported span names. A span
+// that names no session can only be matched against every row there is, and
+// so can a scan that was asked to read everything.
+func sessionsInPlay(fresh map[string]bool, contexts map[string]*sessionContext, exported []usage.Entry, everything bool) agentdb.Scope {
+	if everything {
+		return agentdb.Everything()
+	}
+	ids := make(map[string]bool, len(fresh)+len(contexts))
+	for sessionID := range fresh {
+		ids[sessionID] = true
+	}
+	for sessionID, context := range contexts {
+		ids[sessionID] = true
+		for _, record := range context.records {
+			if record.sourceSession != "" {
+				ids[record.sourceSession] = true
+			}
+		}
+	}
+	for _, entry := range exported {
+		if entry.SessionID == "" {
+			return agentdb.Everything()
+		}
+		ids[entry.SessionID] = true
+	}
+	list := make([]string, 0, len(ids))
+	for sessionID := range ids {
+		list = append(list, sessionID)
+	}
+	sort.Strings(list)
+	return agentdb.Only(list)
 }
 
 // buildStoreEntries turns the usage database rows into entries. The sessions
@@ -135,11 +209,7 @@ func buildStoreEntries(events []storeEvent, sessions map[string]storeSession, co
 		session := sessions[event.sessionID]
 		context := contexts[event.sessionID]
 
-		cwd := agentdata.FirstNonEmpty(session.cwd, context.projectDir())
-		project, projectPath := usage.UnknownProject, ""
-		if path, name, ok := usage.ProjectFromCWD(cwd); ok {
-			project, projectPath = name, path
-		}
+		project, projectPath := sessionProject(session, context)
 
 		entry := usageprovider.BaseEntry(
 			usage.ProviderCopilot,
@@ -152,6 +222,10 @@ func buildStoreEntries(events []storeEvent, sessions map[string]storeSession, co
 			event.tokens,
 		)
 		entry.ID = storeEntryID(event)
+		entry.ReasoningEffort = event.effort
+		if context != nil {
+			entry.ProviderVersion = context.version
+		}
 		entries = append(entries, entry)
 		bySession[event.sessionID] = append(bySession[event.sessionID], i)
 	}
@@ -238,37 +312,81 @@ func storeEntryID(event storeEvent) string {
 	)
 }
 
-// fingerprintSet answers whether the store already recorded an API call an
-// OpenTelemetry record describes: same session, model and token counts,
-// within a two-second window of each other.
-type fingerprintSet map[string][]time.Time
+// sessionProject names the project a session worked in: the directory the
+// sessions table recorded, else the one its transcript started in.
+func sessionProject(session storeSession, context *sessionContext) (string, string) {
+	cwd := agentdata.FirstNonEmpty(session.cwd, context.projectDir())
+	if path, name, ok := usage.ProjectFromCWD(cwd); ok {
+		return name, path
+	}
+	return usage.UnknownProject, ""
+}
+
+// fingerprintSet answers whether an API call is already counted: the same
+// model and token counts, within two seconds. Each recorded call answers for
+// one other record of it and no more, so two calls alike in every number stay
+// two.
+type fingerprintSet map[string][]*fingerprint
+
+type fingerprint struct {
+	sessionID string
+	timestamp time.Time
+	taken     bool
+	// event is the recorded call itself, in the slice the set was built from.
+	event *storeEvent
+}
 
 func storeFingerprints(events []storeEvent) fingerprintSet {
 	set := make(fingerprintSet, len(events))
-	for _, event := range events {
-		key := fingerprintKey(event.sessionID, event.model, event.tokens)
-		set[key] = append(set[key], event.timestamp)
+	for i := range events {
+		event := &events[i]
+		key := fingerprintKey(event.model, event.tokens)
+		set[key] = append(set[key], &fingerprint{sessionID: event.sessionID, timestamp: event.timestamp, event: event})
 	}
 	return set
 }
 
-func (s fingerprintSet) matches(sessionID, model string, tokens usage.TokenUsage, timestamp time.Time) bool {
+// firstSeen is when each session's earliest recorded call was made.
+func (s fingerprintSet) firstSeen() map[string]time.Time {
+	first := make(map[string]time.Time)
+	for _, candidates := range s {
+		for _, candidate := range candidates {
+			if at, ok := first[candidate.sessionID]; !ok || candidate.timestamp.Before(at) {
+				first[candidate.sessionID] = candidate.timestamp
+			}
+		}
+	}
+	return first
+}
+
+// take claims the recorded call matching these numbers, if one is left. An
+// empty sessionID matches a call in any session: a transcript that carries
+// another session's records names them by their numbers alone.
+func (s fingerprintSet) take(sessionID, model string, tokens usage.TokenUsage, timestamp time.Time) bool {
+	return s.claim(sessionID, model, tokens, timestamp) != nil
+}
+
+// claim is take that also returns the recorded call it claimed, nil for none.
+func (s fingerprintSet) claim(sessionID, model string, tokens usage.TokenUsage, timestamp time.Time) *storeEvent {
 	const tolerance = 2 * time.Second
-	for _, candidate := range s[fingerprintKey(sessionID, model, tokens)] {
-		delta := candidate.Sub(timestamp)
+	for _, candidate := range s[fingerprintKey(model, tokens)] {
+		if candidate.taken || (sessionID != "" && candidate.sessionID != sessionID) {
+			continue
+		}
+		delta := candidate.timestamp.Sub(timestamp)
 		if delta < 0 {
 			delta = -delta
 		}
 		if delta <= tolerance {
-			return true
+			candidate.taken = true
+			return candidate.event
 		}
 	}
-	return false
+	return nil
 }
 
-func fingerprintKey(sessionID, model string, tokens usage.TokenUsage) string {
+func fingerprintKey(model string, tokens usage.TokenUsage) string {
 	return strings.Join([]string{
-		sessionID,
 		model,
 		strconv.FormatUint(tokens.InputTokens, 10),
 		strconv.FormatUint(tokens.OutputTokens, 10),
@@ -288,13 +406,17 @@ const (
 )
 
 type candidate struct {
-	source                 sourceKind
-	traceID                string
-	responseID             string
-	sessionID              string
-	model                  string
-	timestamp              time.Time
-	tokens                 usage.TokenUsage
+	source     sourceKind
+	traceID    string
+	responseID string
+	sessionID  string
+	model      string
+	timestamp  time.Time
+	tokens     usage.TokenUsage
+	// keyTokens are the counts the entry id was first minted from. See
+	// otelTokens.
+	keyTokens              usage.TokenUsage
+	version                string
 	dedupKey               string
 	sourceFile             string
 	sourceLine             int
@@ -334,10 +456,12 @@ func parseOTELFile(path string) ([]usage.Entry, error) {
 			candidate.sessionID,
 			candidate.model,
 			"GitHub Copilot CLI",
-			candidate.tokens,
+			candidate.keyTokens,
 		)
 		usageprovider.SetSource(&entry, candidate.sourceFile, candidate.sourceLine, candidate.sourceStart, candidate.sourceEnd)
 		entry.ID = usageprovider.StableEntryID(entry, candidate.dedupKey)
+		entry.Usage = candidate.tokens
+		entry.ProviderVersion = candidate.version
 		entries = append(entries, entry)
 	}
 	return entries, nil
@@ -378,21 +502,7 @@ func recordCandidate(path string, line agentdata.LineJSON, index int, fallback t
 	if !ok {
 		return candidate{}, false
 	}
-	input := agentdata.UintField(attrs, "gen_ai.usage.input_tokens")
-	cacheRead := agentdata.UintField(attrs, "gen_ai.usage.cache_read.input_tokens")
-	if cacheRead <= input {
-		input -= cacheRead
-	} else {
-		input = 0
-	}
-	tokens := usage.TokenUsage{
-		InputTokens:              input,
-		OutputTokens:             agentdata.UintField(attrs, "gen_ai.usage.output_tokens"),
-		CacheCreationInputTokens: agentdata.UintField(attrs, "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens"),
-		CacheReadInputTokens:     cacheRead,
-		ReasoningOutputTokens:    agentdata.UintField(attrs, "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens"),
-	}
-	tokens = usageprovider.ApplyTotalFallback(tokens, agentdata.UintField(attrs, "gen_ai.usage.total_tokens", "gen_ai.usage.total.token_count"))
+	tokens, keyTokens := otelTokens(attrs)
 	if !usageprovider.NonZero(tokens) {
 		return candidate{}, false
 	}
@@ -428,12 +538,62 @@ func recordCandidate(path string, line agentdata.LineJSON, index int, fallback t
 		model:       model,
 		timestamp:   timestamp,
 		tokens:      tokens,
+		keyTokens:   keyTokens,
+		version:     agentdata.StringField(agentdata.ObjectAt(agentdata.ObjectAt(record["resource"])["attributes"]), "service.version"),
 		dedupKey:    dedupKey(source, record, attrs, traceID, sessionID, timestamp, index),
 		sourceFile:  path,
 		sourceLine:  line.Line,
 		sourceStart: line.Start,
 		sourceEnd:   line.End,
 	}, true
+}
+
+// otelTokens splits a record's counters into disjoint buckets. The CLI's
+// input count includes the tokens read from and written to the cache, and its
+// output count includes the reasoning tokens — the same convention as the
+// usage records and the store (CLI 1.0.120: a span of input 23029, cache
+// write 23025, output 216, reasoning 150 is the call the transcript records
+// with those same four numbers). Reasoning stays a bucket of its own only
+// when the record's total says it was counted on top of the output.
+//
+// The second result is the split this parser first shipped with — cache
+// writes left inside input, reasoning added on top of output. It is wrong,
+// and it is what the ids of every entry already uploaded were hashed from, so
+// ids keep being minted from it: a corrected count under a new id would
+// upload the whole history a second time.
+func otelTokens(attrs map[string]any) (usage.TokenUsage, usage.TokenUsage) {
+	input := agentdata.UintField(attrs, "gen_ai.usage.input_tokens")
+	output := agentdata.UintField(attrs, "gen_ai.usage.output_tokens")
+	cacheRead := agentdata.UintField(attrs, "gen_ai.usage.cache_read.input_tokens")
+	cacheWrite := agentdata.UintField(attrs, "gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens")
+	reasoning := agentdata.UintField(attrs, "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens")
+	total := agentdata.UintField(attrs, "gen_ai.usage.total_tokens", "gen_ai.usage.total.token_count")
+
+	legacy := usage.TokenUsage{
+		OutputTokens:             output,
+		CacheCreationInputTokens: cacheWrite,
+		CacheReadInputTokens:     cacheRead,
+		ReasoningOutputTokens:    reasoning,
+	}
+	if cacheRead <= input {
+		legacy.InputTokens = input - cacheRead
+	}
+	legacy = usageprovider.ApplyTotalFallback(legacy, total)
+
+	read := min(cacheRead, input)
+	write := min(cacheWrite, input-read)
+	tokens := usage.TokenUsage{
+		InputTokens:              input - read - write,
+		OutputTokens:             output,
+		CacheCreationInputTokens: write,
+		CacheReadInputTokens:     read,
+		ReasoningOutputTokens:    reasoning,
+	}
+	if total < input+output+reasoning {
+		tokens.ReasoningOutputTokens = min(reasoning, output)
+		tokens.OutputTokens = output - tokens.ReasoningOutputTokens
+	}
+	return usageprovider.ApplyTotalFallback(tokens, total), legacy
 }
 
 func recordSource(record, attrs map[string]any) (sourceKind, bool) {

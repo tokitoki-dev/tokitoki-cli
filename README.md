@@ -115,7 +115,7 @@ unit is installed. macOS and Windows use launchd and Windows services.
 ## Supported tools
 
 Claude Code, Codex, GitHub Copilot, Gemini CLI, Kimi, Qwen, OpenClaw, Pi,
-Amp, Droid, Kilo, Hermes, Codebuff, OpenCode, Goose, WorkBuddy. Default directories are
+Amp, Droid, Kilo, Hermes, Codebuff, OpenCode, Goose, WorkBuddy, Antigravity, Cursor (Grok Build). Default directories are
 scanned automatically; use `--provider-dir` to add or override one.
 
 ## Project names
