@@ -45,6 +45,7 @@ type sessionMetaPayload struct {
 	ID         string `json:"id"`
 	CWD        string `json:"cwd"`
 	Originator string `json:"originator"`
+	CLIVersion string `json:"cli_version"`
 	// "vscode", "cli", or for a thread another thread spawned,
 	// {"subagent": {...}}. Raw: only that last shape is read.
 	Source json.RawMessage `json:"source"`
@@ -236,6 +237,8 @@ type fileState struct {
 	model       string
 	language    string
 	client      string
+	// version is the codex build that wrote the rollout (cli_version).
+	version string
 	// awaiting holds parsed patches keyed by call_id until their tool output
 	// confirms the patch actually applied; pending holds confirmed patches
 	// waiting to be folded into the next token_count entry.
@@ -298,6 +301,9 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 		}
 		if client := usage.NormalizeClient(payload.Originator); client != "" {
 			state.client = client
+		}
+		if version := strings.TrimSpace(payload.CLIVersion); version != "" {
+			state.version = version
 		}
 		var source struct {
 			Subagent json.RawMessage `json:"subagent"`
@@ -429,17 +435,18 @@ func (state *fileState) turnBoundary(timestamp string, payload eventPayload) []u
 // callEntry builds the api_call entry for one response's usage.
 func (state *fileState) callEntry(timestamp time.Time, tokens tokenUsagePayload, includesReasoning *bool) usage.Entry {
 	return usage.Entry{
-		Provider:    usage.ProviderCodex,
-		Timestamp:   timestamp,
-		Date:        timestamp.In(time.Local).Format("2006-01-02"),
-		Project:     projectName(state.projectPath),
-		ProjectPath: state.projectPath,
-		SessionID:   state.sessionID,
-		Model:       state.model,
-		Language:    stateLanguage(state),
-		OS:          usage.NormalizeOS(runtime.GOOS),
-		Client:      state.client,
-		Usage:       accountUsage(tokens, includesReasoning),
+		Provider:        usage.ProviderCodex,
+		Timestamp:       timestamp,
+		Date:            timestamp.In(time.Local).Format("2006-01-02"),
+		Project:         projectName(state.projectPath),
+		ProjectPath:     state.projectPath,
+		SessionID:       state.sessionID,
+		Model:           state.model,
+		Language:        stateLanguage(state),
+		OS:              usage.NormalizeOS(runtime.GOOS),
+		Client:          state.client,
+		ProviderVersion: state.version,
+		Usage:           accountUsage(tokens, includesReasoning),
 	}
 }
 

@@ -247,19 +247,21 @@ func readSessions(db *sql.DB, table string, sessions map[string]session) {
 		if err := rows.Scan(&id, &directory, &version, &model); err != nil {
 			continue
 		}
-		if _, known := sessions[id]; known {
-			continue
-		}
 		// The session's model is stored as a JSON object, unlike the message's
 		// flat modelID.
 		block := agentdata.DecodeJSONObjectString(model)
+		// A session in both tables keeps what the first said; the second only
+		// fills in what the first left empty.
+		known := sessions[id]
 		sessions[id] = session{
-			directory: directory,
-			version:   version,
+			directory: agentdata.FirstNonEmpty(known.directory, directory),
+			version:   agentdata.FirstNonEmpty(known.version, version),
 			model: agentdata.FirstNonEmpty(
+				known.model,
 				agentdata.StringField(block, "id"),
 				agentdata.StringField(block, "modelID"),
 			),
+			parentID: known.parentID,
 		}
 	}
 }
@@ -534,6 +536,9 @@ func newEntry(source string, session session, message *message, tokens usage.Tok
 	sessionID := agentdata.FirstNonEmpty(message.sessionID, usage.UnknownProject)
 	entry := usageprovider.BaseEntry(usage.ProviderOpenCode, timestamp, project, projectPath, sessionID, model, "OpenCode", tokens)
 	usageprovider.SetSource(&entry, source, 0, 0, 0)
+	// OpenCode stamps a session with the build that created it and nothing
+	// finer: a session carried on under a later build keeps the first one's.
+	entry.ProviderVersion = strings.TrimSpace(session.version)
 	entry.ID = stableMessageID(message.id)
 	if entry.ID == "" {
 		entry.ID = usageprovider.StableEntryID(entry)

@@ -310,10 +310,17 @@ type Entry struct {
 	// Client is the human-readable IDE or app source the request came from.
 	// VS Code plugins are normalized across providers, but standalone apps
 	// remain product-specific, e.g. "VS Code", "Codex Desktop", "Claude CLI".
-	Client     string `json:"client,omitempty"`
-	Entity     string `json:"entity,omitempty"`
-	EntityType string `json:"entity_type,omitempty"`
-	Branch     string `json:"branch,omitempty"`
+	Client string `json:"client,omitempty"`
+	// ProviderVersion is the version of whatever Provider names — the agent
+	// that made the call, the editor the heartbeat came from — as that
+	// program reports it: "2.1.334", "0.173.0". One version per event, and
+	// never this CLI's or an editor plugin's: those describe who reported the
+	// event, and travel in the User-Agent and in Raw["plugin"]. Empty when
+	// the source does not say.
+	ProviderVersion string `json:"provider_version,omitempty"`
+	Entity          string `json:"entity,omitempty"`
+	EntityType      string `json:"entity_type,omitempty"`
+	Branch          string `json:"branch,omitempty"`
 	// GitRemote is the remote of the git checkout the work is in, set only
 	// when ProjectPath is that checkout's root (project.Result.GitRemote).
 	GitRemote string `json:"git_remote,omitempty"`

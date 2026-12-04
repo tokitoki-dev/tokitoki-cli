@@ -84,6 +84,7 @@ type Event struct {
 	Language        string `json:"language"`
 	OS              string `json:"os,omitempty"`
 	Client          string `json:"client,omitempty"`
+	ProviderVersion string `json:"provider_version,omitempty"`
 	Entity          string `json:"entity,omitempty"`
 	EntityType      string `json:"entity_type,omitempty"`
 	Branch          string `json:"branch,omitempty"`
@@ -406,6 +407,7 @@ func convertEvent(entry usage.Entry, zoneName string) Event {
 		Language:                   entry.Language,
 		OS:                         entry.OS,
 		Client:                     entry.Client,
+		ProviderVersion:            entry.ProviderVersion,
 		Entity:                     relativeEntity(entry.ProjectPath, entry.Entity),
 		EntityType:                 entry.EntityType,
 		Branch:                     entry.Branch,

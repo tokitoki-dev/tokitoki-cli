@@ -319,17 +319,18 @@ func (state *fileState) toolResult(timestamp, callID, status string) []usage.Ent
 // halves, a turn's halves: the id, the kind, and the session it happened in.
 func (state *fileState) entry(kind, id string, at time.Time) usage.Entry {
 	return usage.Entry{
-		Provider:    usage.ProviderCodex,
-		ID:          usage.StableID(string(usage.ProviderCodex), kind, id),
-		EventKind:   kind,
-		Timestamp:   at,
-		Date:        at.In(time.Local).Format("2006-01-02"),
-		Project:     projectName(state.projectPath),
-		ProjectPath: state.projectPath,
-		SessionID:   state.sessionID,
-		Language:    stateLanguage(state),
-		OS:          usage.NormalizeOS(runtime.GOOS),
-		Client:      state.client,
+		Provider:        usage.ProviderCodex,
+		ID:              usage.StableID(string(usage.ProviderCodex), kind, id),
+		EventKind:       kind,
+		Timestamp:       at,
+		Date:            at.In(time.Local).Format("2006-01-02"),
+		Project:         projectName(state.projectPath),
+		ProjectPath:     state.projectPath,
+		SessionID:       state.sessionID,
+		Language:        stateLanguage(state),
+		OS:              usage.NormalizeOS(runtime.GOOS),
+		Client:          state.client,
+		ProviderVersion: state.version,
 	}
 }
 

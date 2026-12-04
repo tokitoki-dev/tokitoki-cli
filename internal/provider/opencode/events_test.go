@@ -268,6 +268,10 @@ func TestOpenCodeMigratedSessionEmitsEventsOnce(t *testing.T) {
 	counts := make(map[string]int)
 	for _, entry := range entries {
 		counts[entry.EventKind]++
+		// The session row's build, on calls, tools and prompts alike.
+		if entry.ProviderVersion != "2.4.4" {
+			t.Fatalf("%s version = %q, want 2.4.4", entry.EventKind, entry.ProviderVersion)
+		}
 	}
 	want := map[string]int{usage.EventKindAPICall: 1, usage.EventKindToolCall: 1, usage.EventKindToolResult: 1, usage.EventKindPrompt: 1, usage.EventKindPromptEnd: 1}
 	for kind, n := range want {

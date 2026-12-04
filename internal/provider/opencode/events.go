@@ -42,6 +42,7 @@ func eventEntry(from usage.Entry, kind, id string, at time.Time) usage.Entry {
 	// model's provider issued, and some issue the same short ids every time.
 	entry.ID = usage.StableID(string(usage.ProviderOpenCode), kind, from.SessionID, id)
 	entry.SourceFile = from.SourceFile
+	entry.ProviderVersion = from.ProviderVersion
 	return entry
 }
 

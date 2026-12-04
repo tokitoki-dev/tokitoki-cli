@@ -878,3 +878,25 @@ func TestReadUsageFileAttributesForkedLinesToTheRequestingSession(t *testing.T) 
 		t.Fatalf("own line session = %q, want the fork's", entries[1].SessionID)
 	}
 }
+
+// Every event of a transcript line carries the Claude Code build that wrote
+// the line.
+func TestConvertEntriesCarriesTheClaudeCodeVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	writeFile(t, path, `{"sessionId":"session-a","timestamp":"2026-05-21T01:02:03Z","version":"2.1.334","entrypoint":"claude-vscode","requestId":"req-1","cwd":"/repo/project-a","message":{"id":"msg-1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":10,"output_tokens":5}}}
+{"sessionId":"session-a","timestamp":"2026-05-21T01:03:03Z","requestId":"req-2","cwd":"/repo/project-a","message":{"id":"msg-2","model":"claude-sonnet-4-20250514","usage":{"input_tokens":10,"output_tokens":5}}}
+`)
+	entries, err := UsageEntriesFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("len(entries) = %d, want 2", len(entries))
+	}
+	if entries[0].ProviderVersion != "2.1.334" || entries[0].Client != "claude-vscode" {
+		t.Fatalf("version / client = %q / %q, want the build and where it ran, separately", entries[0].ProviderVersion, entries[0].Client)
+	}
+	if entries[1].ProviderVersion != "" {
+		t.Fatalf("version = %q, want none for a line that names none", entries[1].ProviderVersion)
+	}
+}

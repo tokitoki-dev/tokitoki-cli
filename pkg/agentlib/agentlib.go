@@ -631,6 +631,9 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 		Category:   strings.TrimSpace(heartbeat.Category),
 		Raw:        map[string]any{"plugin": strings.TrimSpace(heartbeat.Plugin)},
 	}
+	if sourceType == usage.SourceTypeIDE {
+		entry.ProviderVersion = editorVersion(heartbeat.Plugin)
+	}
 	switch sourceType {
 	case usage.SourceTypeIDE:
 		if strings.TrimSpace(heartbeat.Entity) == "" {
@@ -819,4 +822,27 @@ func DefaultProviderDirs() map[Provider][]string {
 		},
 		ProviderWorkbuddy: {filepath.Join(home, ".workbuddy")},
 	}
+}
+
+// editorVersion reads the editor's own version out of the string every editor
+// plugin identifies itself with: "<editor>/<editor version> <plugin>/<plugin
+// version>", e.g. "Visual Studio Code/1.105.0 tokitoki-vscode/0.4.2". The
+// editor's name may hold spaces; its version does not. Empty when the string
+// is shaped any other way — a version is reported, never guessed.
+func editorVersion(plugin string) string {
+	plugin = strings.TrimSpace(plugin)
+	cut := strings.LastIndex(plugin, " ")
+	if cut < 0 {
+		return ""
+	}
+	editor := strings.TrimSpace(plugin[:cut])
+	slash := strings.LastIndex(editor, "/")
+	if slash < 0 || slash == len(editor)-1 {
+		return ""
+	}
+	version := editor[slash+1:]
+	if version[0] < '0' || version[0] > '9' || strings.ContainsAny(version, " \t") {
+		return ""
+	}
+	return version
 }

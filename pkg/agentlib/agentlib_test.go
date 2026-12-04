@@ -506,3 +506,22 @@ func TestSendHeartbeatRefusesWhatItCannotName(t *testing.T) {
 		}
 	}
 }
+
+// The editor's version is the one a heartbeat reports; the plugin's is who
+// reported it, and stays out.
+func TestEditorVersionComesFromThePluginString(t *testing.T) {
+	for plugin, want := range map[string]string{
+		"Visual Studio Code/1.105.0 tokitoki-vscode/0.4.2": "1.105.0",
+		"IntelliJ IDEA/2026.2.1 tokitoki-jetbrains/0.3.0":  "2026.2.1",
+		"vim/9.1 tokitoki-vim/0.2.0":                       "9.1",
+		"  Cursor/2.3.0  tokitoki-vscode/0.4.2 ":           "2.3.0",
+		"tokitoki-vscode/0.4.2":                            "",
+		"Visual Studio Code tokitoki-vscode/0.4.2":         "",
+		"Editor/unknown tokitoki-vscode/0.4.2":             "",
+		"":                                                 "",
+	} {
+		if got := editorVersion(plugin); got != want {
+			t.Errorf("editorVersion(%q) = %q, want %q", plugin, got, want)
+		}
+	}
+}

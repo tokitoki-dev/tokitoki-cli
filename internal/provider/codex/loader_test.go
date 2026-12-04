@@ -812,3 +812,25 @@ func TestLoadEntriesRereadsUnchangedFileThatEndsOnWaitingRecord(t *testing.T) {
 		t.Fatalf("entries = %+v, want the waiting file's record only", entries)
 	}
 }
+
+// The rollout's first line names the codex build; every event read from the
+// file carries it.
+func TestReadUsageFileCarriesTheCodexVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-2026-06-04T01-02-03-session-1.jsonl")
+	writeFile(t, path, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app","originator":"codex-tui","cli_version":"0.173.0"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}
+`)
+	entries, err := ReadUsageFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("no entries")
+	}
+	for _, entry := range entries {
+		if entry.ProviderVersion != "0.173.0" {
+			t.Fatalf("%s version = %q, want 0.173.0", entry.EventKind, entry.ProviderVersion)
+		}
+	}
+}
