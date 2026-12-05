@@ -32,11 +32,12 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 }
 
 func loadDatabase(path string) ([]usage.Entry, error) {
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 
 	rows, err := db.Query(`
 		SELECT id, model, billing_provider, started_at, message_count, input_tokens,

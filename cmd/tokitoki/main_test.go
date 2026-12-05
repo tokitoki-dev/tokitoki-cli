@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,8 +27,8 @@ func TestParseRunFlagsDefaultsToProviderDirs(t *testing.T) {
 	if !ok {
 		t.Fatal("parseRunFlags() ok = false, want true")
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) != 1 || got[0] != filepath.Join(home, ".claude") {
-		t.Fatalf("claude dirs = %#v, want default home dir", got)
+	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
+		t.Fatalf("claude dirs = %#v, want the default home dir, then the desktop app's", got)
 	}
 	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
 		t.Fatalf("codex dirs = %#v, want default home dir", got)
@@ -250,17 +251,112 @@ func TestRunHeartbeatUploadsAnAppEvent(t *testing.T) {
 	if event.Category != "public.app-category.business" {
 		t.Fatalf("category = %q, want the app's declared one", event.Category)
 	}
-	if event.Project != "Unknown" {
-		t.Fatalf("project = %q, want Unknown: no project is guessed for an app", event.Project)
+	if event.Project != "" {
+		t.Fatalf("project = %q, want none: an app is in no project", event.Project)
 	}
-	if event.Entity != "" || event.Language != "Unknown" || event.IsWrite != nil {
-		t.Fatalf("file fields = %q %q %v, want empty, Unknown, nil on an app heartbeat",
+	if event.Entity != "" || event.Language != "" || event.IsWrite != nil {
+		t.Fatalf("file fields = %q %q %v, want all empty on an app heartbeat",
 			event.Entity, event.Language, event.IsWrite)
 	}
 
 	// An app heartbeat must name its app.
 	if code := run([]string{"heartbeat", "--source-type", "app", "--client", "Slack"}); code != 2 {
 		t.Fatalf("run(heartbeat --source-type app without --provider) = %d, want 2", code)
+	}
+}
+
+// recordUploads serves the upload endpoint, accepting everything, and records
+// each request's events as the raw JSON objects they arrived as — so a test
+// can tell a field left out from one sent empty.
+func recordUploads(t *testing.T) *[][]map[string]any {
+	t.Helper()
+	uploads := &[][]map[string]any{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := io.Reader(r.Body)
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer gr.Close()
+			body = gr
+		}
+		var payload struct {
+			Events []map[string]any `json:"events"`
+		}
+		if err := json.NewDecoder(body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		*uploads = append(*uploads, payload.Events)
+		accepted := []string{}
+		for _, event := range payload.Events {
+			accepted = append(accepted, event["id"].(string))
+		}
+		_ = json.NewEncoder(w).Encode(usageupload.Response{OK: true, Accepted: accepted, Duplicate: []string{}, Rejected: []usageupload.Reject{}})
+	}))
+	t.Cleanup(server.Close)
+	previousServer := config.ServerURL
+	config.ServerURL = server.URL
+	t.Cleanup(func() { config.ServerURL = previousServer })
+	return uploads
+}
+
+// An app is about no project and no file: the upload leaves both fields
+// out rather than send the "Unknown" an agent's unnamed project is.
+func TestRunHeartbeatSendsNoProjectOrLanguageForAnApp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if code := run([]string{"set", "key", "tokitoki_test_key"}); code != 0 {
+		t.Fatalf("run(set key) = %d, want 0", code)
+	}
+	uploads := recordUploads(t)
+
+	if code := run([]string{"heartbeat", "--source-type", "app", "--provider", "com.tinyspeck.slackmacgap"}); code != 0 {
+		t.Fatalf("run(heartbeat) = %d, want 0", code)
+	}
+	if len(*uploads) != 1 || len((*uploads)[0]) != 1 {
+		t.Fatalf("uploads = %v, want one request with one event", *uploads)
+	}
+	event := (*uploads)[0][0]
+	for _, field := range []string{"project", "language", "project_path_hash", "entity"} {
+		if value, sent := event[field]; sent {
+			t.Errorf("%s = %v, want it left out of an app event", field, value)
+		}
+	}
+}
+
+// App heartbeats come every minute; they set off an upload at most every
+// AppUploadInterval, and what they queue in between goes with the next
+// upload anything sets off — here an editor heartbeat, which never waits.
+func TestRunHeartbeatThrottlesAppUploadsOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if code := run([]string{"set", "key", "tokitoki_test_key"}); code != 0 {
+		t.Fatalf("run(set key) = %d, want 0", code)
+	}
+	uploads := recordUploads(t)
+
+	app := func(at string) {
+		t.Helper()
+		if code := run([]string{"heartbeat", "--source-type", "app", "--provider", "com.tinyspeck.slackmacgap", "--time", at}); code != 0 {
+			t.Fatalf("run(app heartbeat) = %d, want 0", code)
+		}
+	}
+	app("1784188800")
+	app("1784188860")
+	app("1784188920")
+	if len(*uploads) != 1 {
+		t.Fatalf("requests after three app heartbeats = %d, want 1: the first uploads, the rest wait", len(*uploads))
+	}
+
+	file := filepath.Join(t.TempDir(), "main.go")
+	if code := run([]string{"heartbeat", "--entity", file, "--editor", "vscode"}); code != 0 {
+		t.Fatalf("run(editor heartbeat) = %d, want 0", code)
+	}
+	if len(*uploads) != 2 {
+		t.Fatalf("requests after an editor heartbeat = %d, want 2: an editor's uploads at once", len(*uploads))
+	}
+	if got := len((*uploads)[1]); got != 3 {
+		t.Fatalf("events in the editor's upload = %d, want 3: the two waiting app heartbeats and its own", got)
 	}
 }
 
@@ -357,8 +453,8 @@ func TestParseWorkerFlagsDefaultsToProviderDirs(t *testing.T) {
 	if flags.interval != 30*time.Second {
 		t.Fatalf("interval = %s, want 30s", flags.interval)
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) != 1 || got[0] != filepath.Join(home, ".claude") {
-		t.Fatalf("claude dirs = %#v, want default home dir", got)
+	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
+		t.Fatalf("claude dirs = %#v, want the default home dir, then the desktop app's", got)
 	}
 	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
 		t.Fatalf("codex dirs = %#v, want default home dir", got)

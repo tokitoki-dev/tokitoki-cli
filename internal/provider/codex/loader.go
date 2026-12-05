@@ -671,10 +671,10 @@ func parsePatchEnvelope(text, cwd string) []patchFile {
 
 func resolvePatchPath(cwd, path string) string {
 	path = strings.TrimSpace(path)
-	if path == "" || filepath.IsAbs(path) || strings.TrimSpace(cwd) == "" {
+	if path == "" || usage.IsAbs(path) || strings.TrimSpace(cwd) == "" {
 		return path
 	}
-	return filepath.Join(cwd, path)
+	return usage.ResolvePath(cwd, path)
 }
 
 // outputSucceeded reports whether a tool output confirms the patch applied.

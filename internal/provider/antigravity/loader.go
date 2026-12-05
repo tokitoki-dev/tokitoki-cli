@@ -185,11 +185,12 @@ func loadEntries(roots []string, filter usage.FileFilter) ([]usage.Entry, error)
 // readConversation reads one database. It returns nil for a database that is
 // not a conversation: Antigravity keeps others beside them.
 func readConversation(src source) (*conversation, error) {
-	db, err := agentdb.OpenSQLite(src.path)
+	handle, err := agentdb.OpenSQLite(src.path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 	if !agentdb.TableExists(db, "steps") {
 		return nil, nil
 	}

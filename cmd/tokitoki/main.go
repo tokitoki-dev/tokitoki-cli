@@ -103,7 +103,7 @@ func run(args []string) int {
 // still logs its finish, and whatever went wrong inside it.
 func logsRun(command string) bool {
 	switch command {
-	case "get", "project", "data-dir", "server-url":
+	case "get", "project", "data-dir", "server-url", "scan-dirs":
 		return false
 	}
 	return true
@@ -188,6 +188,9 @@ func dispatch(args []string) int {
 	}
 	if len(args) > 0 && args[0] == "server-url" {
 		return runServerURL(args[1:])
+	}
+	if len(args) > 0 && args[0] == "scan-dirs" {
+		return runScanDirs(args[1:])
 	}
 	if len(args) > 0 && args[0] == "__service-run" {
 		return runServiceWorker(args[1:])
@@ -670,6 +673,21 @@ func runDataDir(args []string) int {
 	return 0
 }
 
+// runScanDirs prints the directories a sync reads, one per line: those of
+// this machine and of the WSL distributions running now, existing ones only.
+// A front-end watches them to sync soon after an agent writes, instead of
+// keeping a list of its own that would fall behind this binary's.
+func runScanDirs(args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(os.Stderr, "usage: tokitoki scan-dirs")
+		return 2
+	}
+	for _, dir := range agentlib.ScanDirs() {
+		fmt.Fprintln(os.Stdout, dir)
+	}
+	return 0
+}
+
 // runServerURL prints the server this binary reports to. Like the data
 // directory it is fixed at build time and read from nowhere else, so the only
 // way to know where a given binary sends events is to ask it.
@@ -1069,6 +1087,7 @@ Commands:
   upload enable|disable|status  Turn uploading on or off
   data-dir                      Show where this binary keeps its state
   server-url                    Show which server this binary reports to
+  scan-dirs                     Show the agent data directories a sync reads
   service SUBCOMMAND            Manage sync service
     install                     Register service
     uninstall                   Unregister service
@@ -1168,6 +1187,8 @@ App heartbeat (--source-type app):
                                 app's version is read from it, as an
                                 editor's is from an editor plugin's
   The editor options above do not apply: an app heartbeat has no file.
+  App heartbeats are queued and set off an upload at most every 5 minutes;
+  a sync or an editor heartbeat in between takes them along.
 
 Both:
   --source-type TYPE            ide (default) or app
@@ -1224,6 +1245,27 @@ Details:
 
 Example:
   tokitoki data-dir
+`)
+		case "scan-dirs":
+			fmt.Fprint(os.Stderr, `scan-dirs
+
+Show the agent data directories a sync reads, one per line.
+
+Details:
+  Every agent this binary knows keeps its data in a directory of its own;
+  sync reads each one that exists, so there is nothing to configure. The
+  list follows the agents' own settings (CLAUDE_CONFIG_DIR, CODEX_HOME,
+  COPILOT_HOME, XDG_CONFIG_HOME).
+
+  On Windows it also holds the homes of the WSL distributions running now
+  (\\wsl$\<distribution>\home\<user>\...), so agents used inside WSL
+  are counted too. A home whose distribution runs a signed-in Tokitoki of
+  its own is left to that one. Set TOKITOKI_WSL=off to scan no WSL home.
+
+  Front-ends watch these directories to sync soon after an agent writes.
+
+Example:
+  tokitoki scan-dirs
 `)
 		case "server-url":
 			fmt.Fprint(os.Stderr, `server-url

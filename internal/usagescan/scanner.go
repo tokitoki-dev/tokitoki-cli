@@ -33,6 +33,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageprovider"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 )
 
 type Scanner struct {
@@ -121,14 +122,25 @@ func (s *Scanner) Scan(providerDirs map[usage.Provider][]string) (Result, error)
 			errs = append(errs, fmt.Errorf("no usage provider registered for %q", providerID))
 			continue
 		}
-		providerResult, err := s.scanProvider(provider, dirs, scanned)
-		result.setProviderResult(providerID, providerResult)
-		if err != nil {
-			errs = append(errs, err)
-			// Logged here, where the provider is still known. The caller gets
-			// these joined with whatever else went wrong in the run, and a
-			// joined error names nobody.
-			s.log(slog.LevelError, "provider scan failed", "provider", string(providerID), "error", err)
+		for _, group := range groupByRoot(dirs) {
+			providerResult, err := s.scanProvider(provider, group.dirs, group.root, scanned)
+			result.addProviderResult(providerID, providerResult)
+			if err != nil && group.root != "" {
+				// A distribution can stop between listing and reading, and its
+				// share then vanishes mid-scan. That is the distribution's
+				// state, not a fault of this run: what was read is kept, the
+				// rest waits for the next scan that finds it running, and
+				// Windows' own data still goes up now.
+				s.log(slog.LevelWarn, "WSL scan incomplete", "provider", string(providerID), "distro", group.root, "error", err)
+				continue
+			}
+			if err != nil {
+				errs = append(errs, err)
+				// Logged here, where the provider is still known. The caller
+				// gets these joined with whatever else went wrong in the run,
+				// and a joined error names nobody.
+				s.log(slog.LevelError, "provider scan failed", "provider", string(providerID), "error", err)
+			}
 		}
 	}
 
@@ -164,11 +176,11 @@ func (s *Scanner) logResult(result Result) {
 	s.log(level, "scan finished", "parsed", parsed, "inserted", inserted, slog.Group("queued", queued...))
 }
 
-func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
+func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
 	var result ProviderResult
 	configured := providerWithPaths(provider, paths)
 	if streamer, ok := configured.(streamProvider); ok {
-		return s.scanStreaming(streamer, scanned)
+		return s.scanStreaming(streamer, root, scanned)
 	}
 	pending := make(map[string]usagedb.FileState)
 	started := time.Now()
@@ -195,7 +207,7 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 	if err != nil {
 		return result, err
 	}
-	s.prepare(entries)
+	s.prepare(entries, root)
 	insert := s.db.InsertEvents
 	if totals, ok := configured.(totalsProvider); ok && totals.ReportsRunningTotals() {
 		insert = s.db.InsertGrowth
@@ -266,7 +278,7 @@ func fullyConsumed(state usagedb.FileState) bool {
 // the two costs a re-parse of one file, which is wasted work. The reverse
 // order would record progress over events that were never stored, and that is
 // lost data — see UpsertScannedFiles.
-func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usagedb.FileState) (ProviderResult, error) {
+func (s *Scanner) scanStreaming(streamer streamProvider, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
 	var result ProviderResult
 
 	// A file whose stat is unchanged holds nothing new. Skipping it here is
@@ -321,7 +333,7 @@ func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usag
 	}
 
 	emit := func(path string, entries []usage.Entry, offset int64) error {
-		s.prepare(entries)
+		s.prepare(entries, root)
 		inserted, err := s.db.InsertEvents(entries)
 		if err != nil {
 			return err
@@ -357,11 +369,54 @@ func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usag
 // once, rather than assumed by the server of any event that names no type.
 // It runs after providers have built their event IDs, and no ID includes
 // either field, so neither can re-upload an event.
-func (s *Scanner) prepare(entries []usage.Entry) {
+//
+// root is the WSL distribution share the entries were read from, or empty.
+// An agent there recorded Linux paths, which are made paths this machine can
+// open before anything looks for the repository they are in.
+func (s *Scanner) prepare(entries []usage.Entry, root string) {
 	for i := range entries {
 		entries[i].SourceType = usage.SourceTypeAI
+		if root != "" {
+			hostPaths(&entries[i], root)
+		}
 	}
 	s.resolveProjects(entries)
+}
+
+// hostPaths turns the paths an agent inside WSL recorded into Windows paths.
+func hostPaths(entry *usage.Entry, root string) {
+	entry.ProjectPath = wsl.HostPath(root, entry.ProjectPath)
+	entry.Entity = wsl.HostPath(root, entry.Entity)
+	for i := range entry.Files {
+		entry.Files[i].Path = wsl.HostPath(root, entry.Files[i].Path)
+	}
+}
+
+// rootGroup is the dirs of one provider that lie in one place: this machine
+// (root empty) or one WSL distribution.
+type rootGroup struct {
+	root string
+	dirs []string
+}
+
+// groupByRoot splits a provider's dirs by the WSL distribution they lie in,
+// keeping the order they were given in. Each group is scanned on its own so
+// its entries are translated against the one distribution they came from.
+func groupByRoot(dirs []string) []rootGroup {
+	var groups []rootGroup
+	index := make(map[string]int)
+	for _, dir := range dirs {
+		root, _ := wsl.Root(dir)
+		key := strings.ToLower(root)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, rootGroup{root: root})
+		}
+		groups[i].dirs = append(groups[i].dirs, dir)
+	}
+	return groups
 }
 
 func (s *Scanner) resolveProjects(entries []usage.Entry) {
@@ -522,11 +577,14 @@ func (s *Scanner) scanOrder(providerDirs map[usage.Provider][]string) []usage.Pr
 	return append(order, unknown...)
 }
 
-func (r *Result) setProviderResult(provider usage.Provider, result ProviderResult) {
+func (r *Result) addProviderResult(provider usage.Provider, result ProviderResult) {
 	if r.Providers == nil {
 		r.Providers = make(map[usage.Provider]ProviderResult)
 	}
-	r.Providers[provider] = result
+	total := r.Providers[provider]
+	total.EventsParsed += result.EventsParsed
+	total.EventsInserted += result.EventsInserted
+	r.Providers[provider] = total
 }
 
 func filterPaths(paths []string) []string {

@@ -3,6 +3,7 @@ package usage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -224,8 +225,16 @@ type FileChange struct {
 // (empty, relative, or the filesystem root), so callers keep their fallback.
 func ProjectFromCWD(cwd string) (string, string, bool) {
 	clean := strings.TrimSpace(cwd)
-	if clean == "" || !filepath.IsAbs(clean) {
+	if clean == "" || !IsAbs(clean) {
 		return "", "", false
+	}
+	if isPosixAbs(clean) {
+		clean = path.Clean(clean)
+		name := path.Base(clean)
+		if name == "/" || strings.TrimSpace(name) == "" {
+			return "", "", false
+		}
+		return clean, name, true
 	}
 	clean = filepath.Clean(clean)
 	name := filepath.Base(clean)
@@ -233,6 +242,19 @@ func ProjectFromCWD(cwd string) (string, string, bool) {
 		return "", "", false
 	}
 	return clean, name, true
+}
+
+// IsAbs reports whether an agent recorded an absolute path. A path starting
+// with one "/" is absolute whatever this machine runs: on Windows it is what
+// an agent inside WSL recorded, and the scanner later turns it into a path
+// Windows can open (see package wsl). Until then it stays in Linux's form,
+// forward slashes and all.
+func IsAbs(p string) bool {
+	return filepath.IsAbs(p) || isPosixAbs(p)
+}
+
+func isPosixAbs(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 // CountLines counts the source lines in a blob of file content. A trailing
@@ -250,17 +272,21 @@ func CountLines(content string) uint64 {
 
 // ResolvePath makes a file path recorded by an agent absolute, interpreting a
 // relative one against the working directory the agent ran in.
-func ResolvePath(cwd, path string) string {
-	path = strings.TrimSpace(path)
+func ResolvePath(cwd, recorded string) string {
+	recorded = strings.TrimSpace(recorded)
 	switch {
-	case path == "":
+	case recorded == "":
 		return ""
-	case filepath.IsAbs(path):
-		return filepath.Clean(path)
+	case isPosixAbs(recorded):
+		return path.Clean(recorded)
+	case filepath.IsAbs(recorded):
+		return filepath.Clean(recorded)
 	case strings.TrimSpace(cwd) == "":
-		return path
+		return recorded
+	case isPosixAbs(strings.TrimSpace(cwd)):
+		return path.Join(strings.TrimSpace(cwd), filepath.ToSlash(recorded))
 	default:
-		return filepath.Join(cwd, path)
+		return filepath.Join(cwd, recorded)
 	}
 }
 
@@ -312,6 +338,14 @@ const (
 	SourceTypeIDE = "ide"
 	SourceTypeApp = "app"
 )
+
+// AnonymousAppProvider is the Provider of an app heartbeat that says when
+// and nothing about which app: one its client was told not to name. It
+// keeps the day's app time whole — the app before it stops being credited
+// when someone switches away — while the app itself stays on the machine.
+// Under Tokitoki's own reverse-DNS prefix, so no real bundle id is it; the
+// server shows it as "Unnamed apps".
+const AnonymousAppProvider = "dev.tokitoki.anonymous-app"
 
 type Entry struct {
 	Provider    Provider  `json:"provider"`

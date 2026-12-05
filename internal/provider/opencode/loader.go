@@ -209,11 +209,12 @@ func loadDatabase(e Engine, path string, filter usage.FileFilter, cursors usage.
 	if cursors != nil && !agentdb.SQLiteChanged(path, filter) {
 		return nil, nil
 	}
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 
 	scope := changedSessions(db, path, cursors)
 	if scope.Empty() {

@@ -301,7 +301,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 // one line — only what is queued first.
 func UsageFiles(paths []string, projectFilter string) []string {
 	files := make([]string, 0)
-	for _, path := range paths {
+	for _, path := range configDirs(paths) {
 		projectsDir := filepath.Join(path, "projects")
 		if isProjectPathSegment(projectFilter) {
 			collectUsageFiles(filepath.Join(projectsDir, projectFilter), &files)
@@ -1186,6 +1186,48 @@ func tokenTotal(usage TokenUsage) uint64 {
 		usage.OutputTokens +
 		usage.CacheCreationInputTokens +
 		usage.CacheReadInputTokens
+}
+
+// desktopSessionDirs are where the Claude desktop app has kept sessions that
+// run Claude Code with a config directory of their own, a ".claude" somewhere
+// below these whose projects directory holds ordinary transcripts: Cowork
+// under local-agent-mode-sessions, the Code tab under claude-code-sessions.
+// Not every build does. The Windows Store build of December 2026 runs Code
+// sessions against ~/.claude, keeps only metadata here, and runs Cowork in
+// the cloud, leaving no transcript on the machine at all.
+var desktopSessionDirs = []string{"local-agent-mode-sessions", "claude-code-sessions"}
+
+// configDirs expands the given roots into Claude Code config directories: a
+// root is one itself (~/.claude), and the desktop app's data directory also
+// holds one per session. Nothing else in a session is read — its audit.jsonl
+// is a second copy of the same API traffic.
+func configDirs(roots []string) []string {
+	dirs := make([]string, 0, len(roots))
+	for _, root := range roots {
+		dirs = append(dirs, root)
+		for _, name := range desktopSessionDirs {
+			collectConfigDirs(filepath.Join(root, name), &dirs)
+		}
+	}
+	return dirs
+}
+
+func collectConfigDirs(dir string, dirs *[]string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if entry.Name() == ".claude" {
+			*dirs = append(*dirs, path)
+			continue
+		}
+		collectConfigDirs(path, dirs)
+	}
 }
 
 func collectUsageFiles(dir string, files *[]string) {

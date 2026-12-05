@@ -37,7 +37,7 @@ func reader(t *testing.T, path string) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	return db.DB
 }
 
 // TestAppendedReadsOnlyWhatIsNew follows one table through the life a cursor

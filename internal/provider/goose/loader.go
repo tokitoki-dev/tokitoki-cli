@@ -64,11 +64,12 @@ func dbPaths(paths []string) []string {
 }
 
 func loadDatabase(path string) ([]usage.Entry, error) {
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 
 	// Older Goose databases predate sessions.updated_at and working_dir.
 	// Selecting NULL in their place gives every schema the same row shape.

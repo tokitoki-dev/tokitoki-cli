@@ -1,6 +1,7 @@
 package usagescan
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -499,4 +500,74 @@ func (p *filteredProvider) WithFileFilter(filter usage.FileFilter) usageprovider
 func (p *filteredProvider) Entries() ([]usage.Entry, error) {
 	p.changed = append(p.changed, p.filter(p.file))
 	return nil, nil
+}
+
+func TestWSLDirsAreScannedApartAndTranslated(t *testing.T) {
+	groups := groupByRoot([]string{
+		`C:\Users\me\.claude`,
+		`\\wsl$\Ubuntu\home\me\.claude`,
+		`\\wsl$\Debian\root\.claude`,
+		`\\WSL$\ubuntu\home\other\.claude`,
+	})
+	if len(groups) != 3 || groups[0].root != "" || groups[1].root != `\\wsl$\Ubuntu` || len(groups[1].dirs) != 2 || groups[2].root != `\\wsl$\Debian` {
+		t.Fatalf("groups = %+v, want this machine, then Ubuntu's two homes, then Debian", groups)
+	}
+
+	entry := usage.Entry{
+		ProjectPath: "/home/me/repo",
+		Entity:      "/home/me/repo/a.go",
+		Files:       []usage.FileChange{{Path: "/mnt/c/work/b.go"}},
+	}
+	hostPaths(&entry, `\\wsl$\Ubuntu`)
+	if entry.ProjectPath != `\\wsl$\Ubuntu\home\me\repo` || entry.Entity != `\\wsl$\Ubuntu\home\me\repo\a.go` || entry.Files[0].Path != `C:\work\b.go` {
+		t.Fatalf("entry = %+v, want Windows paths", entry)
+	}
+}
+
+// wslFailProvider fails whenever it is pointed into a WSL distribution, the
+// way any provider does when the distribution stops mid-scan.
+type wslFailProvider struct{ fakeProvider }
+
+func (p *wslFailProvider) WithPaths(paths []string) usageprovider.Provider {
+	return &wslFailProvider{fakeProvider{provider: p.provider, entries: p.entries, paths: append([]string{}, paths...)}}
+}
+
+func (p *wslFailProvider) Entries() ([]usage.Entry, error) {
+	for _, path := range p.paths {
+		if strings.Contains(path, `wsl$`) {
+			return nil, errors.New("The network name cannot be found.")
+		}
+	}
+	return p.entries, nil
+}
+
+// TestStoppedDistributionDoesNotFailTheScan: Windows' own data is stored and
+// the scan reports success when only a distribution's share failed.
+func TestStoppedDistributionDoesNotFailTheScan(t *testing.T) {
+	dir := t.TempDir()
+	db, err := usagedb.Open(filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	provider := &wslFailProvider{fakeProvider{provider: usage.ProviderClaude, entries: []usage.Entry{{
+		ID: "win-1", Provider: usage.ProviderClaude, SessionID: "s1", Model: "m",
+		Timestamp: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC), Usage: usage.TokenUsage{InputTokens: 5},
+	}}}}
+	result, err := New(db, provider).Scan(map[usage.Provider][]string{
+		usage.ProviderClaude: {dir, `\\wsl$\Ubuntu\home\me\.claude`},
+	})
+	if err != nil {
+		t.Fatalf("Scan = %v, want the stopped distribution left for the next scan", err)
+	}
+	if got := result.Providers[usage.ProviderClaude].EventsInserted; got != 1 {
+		t.Fatalf("inserted %d events, want Windows' one", got)
+	}
+
+	if _, err := New(db, &wslFailProvider{fakeProvider{provider: usage.ProviderClaude}}).Scan(map[usage.Provider][]string{
+		usage.ProviderClaude: {`C:\Users\me\.claude-wsl$`},
+	}); err == nil {
+		t.Fatal("a failure outside WSL must still fail the scan")
+	}
 }

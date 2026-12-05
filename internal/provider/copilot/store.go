@@ -45,6 +45,7 @@ const usageTable = "assistant_usage_events"
 type store struct {
 	path string
 	db   *sql.DB
+	dbh  *agentdb.DB
 	// span is the new rows. It is empty when nothing was written since the
 	// previous scan.
 	span agentdb.Span
@@ -74,7 +75,7 @@ func openStores(paths []string, filter usage.FileFilter, cursors usage.RowCursor
 		if err != nil {
 			continue
 		}
-		opened := &store{path: path, db: db}
+		opened := &store{path: path, db: db.DB, dbh: db}
 		stores = append(stores, opened)
 		if !changed {
 			continue
@@ -85,7 +86,7 @@ func openStores(paths []string, filter usage.FileFilter, cursors usage.RowCursor
 		}
 		key := agentdb.CursorKey(path, usageTable)
 		previous, _ := cursors.Load(key)
-		span, next, err := agentdb.Appended(db, usageTable, "id", previous)
+		span, next, err := agentdb.Appended(db.DB, usageTable, "id", previous)
 		if err != nil {
 			// No such table: a store from before the CLI recorded usage.
 			continue
@@ -98,7 +99,7 @@ func openStores(paths []string, filter usage.FileFilter, cursors usage.RowCursor
 
 func closeStores(stores []*store) {
 	for _, opened := range stores {
-		_ = opened.db.Close()
+		_ = opened.dbh.Close()
 	}
 }
 

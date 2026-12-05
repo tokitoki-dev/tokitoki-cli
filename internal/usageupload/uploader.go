@@ -76,13 +76,16 @@ type Event struct {
 	// Australia/Lord_Howe — is a pure function of the two. Sending it as well
 	// would be a second copy of a derived value, and the copy is what goes
 	// stale when tzdata is corrected.
-	Timezone        string `json:"timezone,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	Project         string `json:"project"`
+	Timezone  string `json:"timezone,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	// Project and Language are always set on an agent's or an editor's event
+	// — "Unknown" when nothing could be named — and never on an app's, which
+	// is about no project and no file (server migration 0078).
+	Project         string `json:"project,omitempty"`
 	ProjectPathHash string `json:"project_path_hash,omitempty"`
 	Model           string `json:"model,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
-	Language        string `json:"language"`
+	Language        string `json:"language,omitempty"`
 	OS              string `json:"os,omitempty"`
 	Client          string `json:"client,omitempty"`
 	ProviderVersion string `json:"provider_version,omitempty"`

@@ -114,11 +114,12 @@ func loadDatabase(path string, filter usage.FileFilter, cursors usage.RowCursors
 	if !agentdb.SQLiteChanged(path, filter) {
 		return nil, nil
 	}
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 	if !agentdb.TableExists(db, table) {
 		return nil, nil
 	}

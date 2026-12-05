@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 )
 
 func TestNewUsesDefaultDataDir(t *testing.T) {
@@ -446,12 +448,13 @@ func TestSendHeartbeatQueuesAnAppAsItsOwnSource(t *testing.T) {
 	if entry.Category != "public.app-category.developer-tools" {
 		t.Fatalf("category = %q, want the declared one", entry.Category)
 	}
-	// No project is guessed for an app: the queue's one spelling of none.
-	if entry.Project != usage.UnknownProject {
-		t.Fatalf("project = %q, want %q", entry.Project, usage.UnknownProject)
+	// An app is about no project and no file: both stay empty, not the
+	// "Unknown" an agent's or editor's unnamed one is.
+	if entry.Project != "" {
+		t.Fatalf("project = %q, want none", entry.Project)
 	}
-	if entry.Entity != "" || entry.Language != usage.UnknownLanguage || entry.IsWrite != nil {
-		t.Fatalf("file fields = %q %q %v, want empty, Unknown, nil", entry.Entity, entry.Language, entry.IsWrite)
+	if entry.Entity != "" || entry.Language != "" || entry.IsWrite != nil {
+		t.Fatalf("file fields = %q %q %v, want empty, empty, nil", entry.Entity, entry.Language, entry.IsWrite)
 	}
 	if len(entry.Raw) != 1 || entry.Raw["plugin"] != "tokitoki-macos/0.2.0" {
 		t.Fatalf("raw = %v, want the plugin alone", entry.Raw)
@@ -490,6 +493,33 @@ func TestSendHeartbeatReportsTheAppsVersion(t *testing.T) {
 	want := usage.StableID("app", "com.tinyspeck.slackmacgap", "", at.Format(time.RFC3339Nano), "false")
 	if entry.ID != want {
 		t.Fatalf("id = %q, want the version-free key %q", entry.ID, want)
+	}
+}
+
+// An anonymous app heartbeat carries when, and nothing about which app —
+// even when its client sends a name along.
+func TestSendHeartbeatKeepsAnAnonymousAppAnonymous(t *testing.T) {
+	at := time.Date(2026, 10, 16, 9, 30, 0, 0, time.UTC)
+	entry := pendingOne(t, Heartbeat{
+		SourceType: usage.SourceTypeApp,
+		Provider:   usage.AnonymousAppProvider,
+		Client:     "WeChat",
+		Category:   "public.app-category.social-networking",
+		Plugin:     "WeChat/4.0.6 tokitoki-macos/0.1.9",
+		Timestamp:  at,
+	})
+	if entry.Provider != usage.AnonymousAppProvider || entry.SourceType != usage.SourceTypeApp {
+		t.Fatalf("source = %q %q, want app / the anonymous provider", entry.SourceType, entry.Provider)
+	}
+	if entry.Client != "" || entry.Category != "" || entry.ProviderVersion != "" {
+		t.Fatalf("client %q category %q version %q, want all empty", entry.Client, entry.Category, entry.ProviderVersion)
+	}
+	if len(entry.Raw) != 1 || entry.Raw["plugin"] != "tokitoki-macos/0.1.9" {
+		t.Fatalf("raw = %v, want the reporter alone", entry.Raw)
+	}
+	want := usage.StableID("app", usage.AnonymousAppProvider, "", at.Format(time.RFC3339Nano), "false")
+	if entry.ID != want {
+		t.Fatalf("id = %q, want %q", entry.ID, want)
 	}
 }
 
@@ -557,5 +587,117 @@ func TestHostVersionComesFromThePluginString(t *testing.T) {
 		if got := hostVersion(plugin); got != want {
 			t.Errorf("hostVersion(%q) = %q, want %q", plugin, got, want)
 		}
+	}
+}
+
+func TestWSLHomesAddEachScannedProvidersLinuxDirs(t *testing.T) {
+	home := filepath.Join("wsl", "Ubuntu", "home", "me")
+	dirs := map[usage.Provider][]string{
+		usage.ProviderClaude: {"/native/.claude"},
+		usage.ProviderCursor: {"/native/cursor"},
+	}
+	addWSLDirs(dirs, []wsl.Home{{Distro: "Ubuntu", Path: home}})
+	addWSLDirs(dirs, []wsl.Home{{Distro: "Ubuntu", Path: home}}) // a second pass adds nothing
+
+	wantClaude := []string{"/native/.claude", filepath.Join(home, ".claude"), filepath.Join(home, ".config", "Claude"), filepath.Join(home, ".config", "claude")}
+	if !slices.Equal(dirs[usage.ProviderClaude], wantClaude) {
+		t.Errorf("claude dirs = %q, want %q", dirs[usage.ProviderClaude], wantClaude)
+	}
+	wantCursor := []string{"/native/cursor", filepath.Join(home, ".config", "Cursor", "User", "globalStorage")}
+	if !slices.Equal(dirs[usage.ProviderCursor], wantCursor) {
+		t.Errorf("cursor dirs = %q, want %q", dirs[usage.ProviderCursor], wantCursor)
+	}
+	if _, ok := dirs[usage.ProviderCodex]; ok {
+		t.Error("a provider not being scanned must not be added")
+	}
+}
+
+func TestWSLHomeWithItsOwnTokitokiIsLeftToIt(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	dataDir := filepath.Join(home, config.DataDirName)
+	if hasOwnTokitoki(home, now) {
+		t.Fatal("a home without Tokitoki owns nothing")
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "data"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := store.UsageDBPath(dataDir)
+	if err := os.WriteFile(db, []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasOwnTokitoki(home, now) {
+		t.Fatal("an install that is not signed in uploads nothing, so it owns nothing")
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "config", "api_key"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !hasOwnTokitoki(home, now) {
+		t.Fatal("a signed-in install that scanned just now owns its home")
+	}
+	if hasOwnTokitoki(home, now.Add(ownInstallFresh+time.Hour)) {
+		t.Fatal("an install that stopped scanning days ago owns nothing")
+	}
+	if err := os.WriteFile(db+"-wal", []byte("wal"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-ownInstallFresh - time.Hour)
+	if err := os.Chtimes(db, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if !hasOwnTokitoki(home, now) {
+		t.Fatal("a write still in the write-ahead log counts as a scan")
+	}
+}
+
+func TestDefaultProviderDirsFollowToolSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "/a/claude, /b/claude")
+	t.Setenv("XDG_CONFIG_HOME", "/xdg")
+	t.Setenv("CODEX_HOME", "/c/codex")
+	t.Setenv("COPILOT_HOME", "")
+	dirs := DefaultProviderDirs()
+	for _, want := range []string{filepath.Join(home, ".claude"), "/a/claude", "/b/claude", "/xdg/claude"} {
+		if !slices.Contains(dirs[ProviderClaude], want) {
+			t.Errorf("claude dirs %q lack %q", dirs[ProviderClaude], want)
+		}
+	}
+	if !slices.Equal(dirs[ProviderCodex], []string{filepath.Join(home, ".codex"), "/c/codex"}) {
+		t.Errorf("codex dirs = %q", dirs[ProviderCodex])
+	}
+}
+
+func TestDefaultProviderDirsFollowDataHomeSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", "/data")
+	t.Setenv("GOOSE_PATH_ROOT", "/goose-root")
+	t.Setenv("HERMES_HOME", "/h/hermes")
+	dirs := DefaultProviderDirs()
+	for provider, wants := range map[Provider][]string{
+		ProviderOpenCode: {filepath.Join(home, ".local", "share", "opencode"), filepath.Clean("/data/opencode")},
+		ProviderKilo:     {filepath.Clean("/data/kilo")},
+		ProviderGoose: {
+			filepath.Join(home, ".local", "share", "goose", "sessions", "sessions.db"),
+			filepath.Join(home, "AppData", "Roaming", "Block", "goose", "data", "sessions", "sessions.db"),
+			filepath.Clean("/data/goose/sessions/sessions.db"),
+			filepath.Clean("/goose-root/data/sessions/sessions.db"),
+		},
+		ProviderHermes: {filepath.Join(home, ".hermes"), filepath.Clean("/h/hermes")},
+	} {
+		for _, want := range wants {
+			if !slices.Contains(dirs[provider], want) {
+				t.Errorf("%s dirs %q lack %q", provider, dirs[provider], want)
+			}
+		}
+	}
+	t.Setenv("XDG_DATA_HOME", "relative")
+	if dirs := DefaultProviderDirs(); slices.Contains(dirs[ProviderKilo], filepath.Clean("relative/kilo")) {
+		t.Error("a relative XDG_DATA_HOME must be ignored, as the tools ignore it")
 	}
 }

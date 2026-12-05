@@ -900,3 +900,40 @@ func TestConvertEntriesCarriesTheClaudeCodeVersion(t *testing.T) {
 		t.Fatalf("version = %q, want none for a line that names none", entries[1].ProviderVersion)
 	}
 }
+
+func TestDesktopSessionsAreReadLikeClaudeCode(t *testing.T) {
+	home := t.TempDir()
+	cli := filepath.Join(home, ".claude")
+	app := filepath.Join(home, "AppData", "Roaming", "Claude")
+	line := func(id string) string {
+		return `{"timestamp":"2026-12-01T01:02:03Z","sessionId":"s","requestId":"req-` + id + `","message":{"id":"msg-` + id + `","model":"claude","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n"
+	}
+	cowork := filepath.Join(app, "local-agent-mode-sessions", "acct", "org", "local_1")
+	code := filepath.Join(app, "claude-code-sessions", "acct", "org", "local_2")
+	write := func(path, content string) {
+		mkdirAll(t, filepath.Dir(path))
+		writeFile(t, path, content)
+	}
+	write(filepath.Join(cowork, ".claude", "projects", "-sessions-x", "cowork-session.jsonl"), line("a"))
+	write(filepath.Join(code, ".claude", "projects", "-repo", "code-session.jsonl"), line("b"))
+	// The same request again: a copy in the session's audit log, and one the
+	// CLI kept too. Neither may count twice.
+	write(filepath.Join(cowork, "audit.jsonl"), line("a")+line("c"))
+	write(filepath.Join(cli, "projects", "-repo", "code-session.jsonl"), line("b"))
+
+	files := UsageFiles([]string{cli, app}, "")
+	if len(files) != 3 {
+		t.Fatalf("files = %v, want the three transcripts", files)
+	}
+	entries, err := LoadEntriesFromPaths([]string{cli, app}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := map[string]bool{}
+	for _, entry := range entries {
+		sessions[entry.SessionID] = true
+	}
+	if len(entries) != 2 || !sessions["cowork-session"] || !sessions["code-session"] {
+		t.Fatalf("entries = %d in sessions %v, want one call in each session", len(entries), sessions)
+	}
+}

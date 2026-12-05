@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagescan"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 )
 
 const (
@@ -666,6 +668,9 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 		// A bundle id is already one spelling per app, chosen by its
 		// developer: kept as sent, case included.
 		entry.Provider = usage.Provider(provider)
+		if provider == usage.AnonymousAppProvider {
+			forgetTheApp(&entry)
+		}
 		// No project: nothing read without a permission says which project
 		// an app was used for, and a guess would only inflate project time.
 	default:
@@ -683,6 +688,21 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 		fmt.Sprintf("%t", entry.IsWrite != nil && *entry.IsWrite),
 	)
 	return c.enqueue(ctx, entry)
+}
+
+// forgetTheApp keeps an anonymous app heartbeat anonymous whatever its client
+// sent along: no name, no category, no version, and of the plugin string only
+// the reporter — the app half would name the app.
+func forgetTheApp(entry *usage.Entry) {
+	entry.Client = ""
+	entry.Category = ""
+	entry.ProviderVersion = ""
+	reporter := ""
+	plugin, _ := entry.Raw["plugin"].(string)
+	if fields := strings.Fields(plugin); len(fields) > 0 {
+		reporter = fields[len(fields)-1]
+	}
+	entry.Raw = map[string]any{"plugin": reporter}
 }
 
 // describeFile fills in what an editor heartbeat knows by being about a file:
@@ -766,8 +786,27 @@ func (c *Client) enqueue(ctx context.Context, entry usage.Entry) error {
 		c.logger.Debug("skip upload; API key is not configured")
 		return nil
 	}
+	// An app heartbeat comes every minute for as long as someone is at the
+	// computer. Uploading each would be a request and a server-side batch a
+	// minute for an event that is only ever read in totals, so app heartbeats
+	// set off an upload at most every AppUploadInterval; what they queue in
+	// between goes with that one, or with whatever sync or editor heartbeat
+	// comes first. The policy is the CLI's, so every front-end that reports
+	// apps gets it without knowing it exists. When the throttle cannot be
+	// read, the upload goes ahead: late is worse than one request too many.
+	if entry.SourceType == usage.SourceTypeApp {
+		due, err := usageDB.Due(usagedb.MetaAppUpload, AppUploadInterval)
+		if err != nil {
+			c.logger.Warn("app upload throttle unreadable; uploading", "error", err)
+		} else if !due {
+			return nil
+		}
+	}
 	return usageupload.SyncPending(ctx, settings, usageDB)
 }
+
+// AppUploadInterval is the most often app heartbeats set off an upload.
+const AppUploadInterval = 5 * time.Minute
 
 func normalizeProviderDirs(raw map[Provider][]string) map[usage.Provider][]string {
 	providerDirs := make(map[usage.Provider][]string, len(raw))
@@ -778,7 +817,82 @@ func normalizeProviderDirs(raw map[Provider][]string) map[usage.Provider][]strin
 			}
 		}
 	}
+	addWSLDirs(providerDirs, wslHomes())
 	return providerDirs
+}
+
+// wslHomes finds the WSL homes to scan; a variable so tests can stand in.
+var wslHomes = func() []wsl.Home {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TOKITOKI_WSL")), "off") {
+		return nil
+	}
+	var homes []wsl.Home
+	for _, home := range wsl.Homes(context.Background()) {
+		if !hasOwnTokitoki(home.Path, time.Now()) {
+			homes = append(homes, home)
+		}
+	}
+	return homes
+}
+
+// ownInstallFresh is how recently a WSL home's own Tokitoki must have written
+// its database to count as running. Every scan it runs writes there at least
+// once a day (housekeep), so three days is a stopped install, not a quiet one.
+const ownInstallFresh = 72 * time.Hour
+
+// hasOwnTokitoki reports whether a home runs a Tokitoki of its own: one with
+// an API key that has scanned lately. Its data is then that install's to
+// upload — it reads the Linux paths natively and reports from Linux — and
+// scanning it from Windows too would only send every event twice for the
+// server to drop. An install that is signed out or has stopped running owns
+// nothing, and Windows goes on scanning the home.
+//
+// Only file sizes and times are looked at; the key itself is never read.
+func hasOwnTokitoki(home string, now time.Time) bool {
+	dataDir := filepath.Join(home, config.DataDirName)
+	key, err := os.Stat(filepath.Join(dataDir, "config", "api_key"))
+	if err != nil || key.Size() == 0 {
+		return false
+	}
+	// A write may still sit in the write-ahead log, the main file's time
+	// moving only when the log is folded back in.
+	for _, path := range []string{store.UsageDBPath(dataDir), store.UsageDBPath(dataDir) + "-wal"} {
+		if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < ownInstallFresh {
+			return true
+		}
+	}
+	return false
+}
+
+// addWSLDirs adds, for every provider being scanned, where that provider
+// keeps its data in each WSL home: agents run inside WSL write there, out of
+// reach of the directories Windows itself has. It is added to whatever dirs
+// were given, defaults or the ones a front-end passed, since those name this
+// machine's directories and never the distributions'.
+//
+// Only Linux's own layout is used: macOS's Library and Windows' AppData do not
+// exist inside a distribution, and looking for them there costs a round trip
+// to the VM each.
+func addWSLDirs(providerDirs map[usage.Provider][]string, homes []wsl.Home) {
+	for _, home := range homes {
+		inside := homeProviderDirs(home.Path)
+		for provider := range providerDirs {
+			for _, dir := range inside[Provider(provider)] {
+				if linuxLayout(home.Path, dir) && !slices.Contains(providerDirs[provider], dir) {
+					providerDirs[provider] = append(providerDirs[provider], dir)
+				}
+			}
+		}
+	}
+}
+
+func linuxLayout(home, dir string) bool {
+	rel, err := filepath.Rel(home, dir)
+	if err != nil {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return first != "Library" && first != "AppData"
 }
 
 func (c *Client) withDataLock(fn func() error) error {
@@ -808,13 +922,86 @@ func DefaultProviderDirs() map[Provider][]string {
 	if err != nil {
 		return nil
 	}
-	// The Copilot CLI keeps its data wherever COPILOT_HOME says, when set.
-	copilot := []string{filepath.Join(home, ".copilot")}
-	if custom := strings.TrimSpace(os.Getenv("COPILOT_HOME")); custom != "" && custom != copilot[0] {
-		copilot = append(copilot, custom)
+	dirs := homeProviderDirs(home)
+	// Where a tool's own setting moves its data, the setting is followed as
+	// well as the default: a directory that does not exist is skipped, and one
+	// the tool used before the setting was made still holds its history.
+	//
+	// Claude Code reads CLAUDE_CONFIG_DIR, a comma-separated list, and honours
+	// XDG_CONFIG_HOME; Codex reads CODEX_HOME; the Copilot CLI COPILOT_HOME.
+	for _, dir := range strings.Split(os.Getenv("CLAUDE_CONFIG_DIR"), ",") {
+		addDir(dirs, ProviderClaude, dir)
 	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); filepath.IsAbs(xdg) {
+		addDir(dirs, ProviderClaude, filepath.Join(xdg, "claude"))
+	}
+	addDir(dirs, ProviderCodex, os.Getenv("CODEX_HOME"))
+	addDir(dirs, ProviderCopilot, os.Getenv("COPILOT_HOME"))
+	addDir(dirs, ProviderHermes, os.Getenv("HERMES_HOME"))
+	addDir(dirs, ProviderCodebuff, os.Getenv("CODEBUFF_DATA_DIR"))
+	// OpenCode, Kilo and Goose keep their data under the XDG data home on
+	// every platform, so a set XDG_DATA_HOME moves it on each.
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); filepath.IsAbs(xdg) {
+		addDir(dirs, ProviderOpenCode, filepath.Join(xdg, "opencode"))
+		addDir(dirs, ProviderKilo, filepath.Join(xdg, "kilo"))
+		addDir(dirs, ProviderGoose, filepath.Join(xdg, "goose", "sessions", "sessions.db"))
+	}
+	// GOOSE_PATH_ROOT moves all of Goose's directories under one root.
+	if root := strings.TrimSpace(os.Getenv("GOOSE_PATH_ROOT")); filepath.IsAbs(root) {
+		addDir(dirs, ProviderGoose, filepath.Join(root, "data", "sessions", "sessions.db"))
+	}
+	return dirs
+}
+
+func addDir(dirs map[Provider][]string, provider Provider, dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	dir = filepath.Clean(dir)
+	if !slices.Contains(dirs[provider], dir) {
+		dirs[provider] = append(dirs[provider], dir)
+	}
+}
+
+// ScanDirs lists the directories a scan with the default settings reads on
+// this machine, WSL homes included, keeping only those that exist. It is what
+// a front-end watches to sync soon after an agent writes: the directories are
+// this binary's to decide, and a front-end that kept its own list would drift
+// from it with every agent added.
+func ScanDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, providerDirs := range normalizeProviderDirs(DefaultProviderDirs()) {
+		for _, dir := range providerDirs {
+			if seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			if _, err := os.Stat(dir); err == nil {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	slices.Sort(dirs)
+	return dirs
+}
+
+// homeProviderDirs is where each provider keeps its data under one home
+// directory, on every platform at once: a directory that does not exist is
+// simply skipped.
+func homeProviderDirs(home string) map[Provider][]string {
+	copilot := []string{filepath.Join(home, ".copilot")}
 	return map[Provider][]string{
-		ProviderClaude:   {filepath.Join(home, ".claude")},
+		// Claude Code's own directory, then the desktop app's, which keeps a
+		// Claude Code directory per Cowork or Code session.
+		ProviderClaude: {
+			filepath.Join(home, ".claude"),
+			filepath.Join(home, "Library", "Application Support", "Claude"),
+			filepath.Join(home, "AppData", "Roaming", "Claude"),
+			filepath.Join(home, ".config", "Claude"),
+			filepath.Join(home, ".config", "claude"),
+		},
 		ProviderCodex:    {filepath.Join(home, ".codex")},
 		ProviderCopilot:  copilot,
 		ProviderGemini:   {filepath.Join(home, ".gemini", "tmp")},
@@ -833,9 +1020,12 @@ func DefaultProviderDirs() map[Provider][]string {
 			filepath.Join(home, "AppData", "Local", "opencode"),
 			filepath.Join(home, "AppData", "Roaming", "opencode"),
 		},
+		// Goose picks its directories with etcetera's app strategy: XDG on
+		// Linux and macOS alike, %APPDATA%\Block\goose\data on Windows. Older
+		// releases used ~/.local/share/Block/goose.
 		ProviderGoose: {
 			filepath.Join(home, ".local", "share", "goose", "sessions", "sessions.db"),
-			filepath.Join(home, "Library", "Application Support", "goose", "sessions", "sessions.db"),
+			filepath.Join(home, "AppData", "Roaming", "Block", "goose", "data", "sessions", "sessions.db"),
 			filepath.Join(home, ".local", "share", "Block", "goose", "sessions", "sessions.db"),
 		},
 		ProviderWorkbuddy: {filepath.Join(home, ".workbuddy")},

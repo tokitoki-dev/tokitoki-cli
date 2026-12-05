@@ -5,7 +5,10 @@ package agentdb
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agentdata"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 
 	// agentdb is the only package that opens these databases, so the driver
 	// registers here.
@@ -39,18 +43,105 @@ func floatValue(value any) (float64, bool) {
 // OpenSQLite opens an agent's database for scanning. Read-only is not a
 // preference but a guarantee: these files belong to running agents, and a
 // scanner that can take write locks on them can also corrupt them.
-func OpenSQLite(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+//
+// A database inside a WSL distribution is read from a copy. SQLite's locks do
+// not hold across the \\wsl$ share, so opening it in place fails as busy, and
+// its shared-memory index cannot be mapped there either. The file and its
+// write-ahead log are copied to a temporary directory together, the copy is
+// opened, and Close removes it.
+func OpenSQLite(path string) (*DB, error) {
+	if _, inWSL := wsl.Root(path); inWSL {
+		return openSnapshot(path)
+	}
+	return open(sqliteURI(path)+"?mode=ro", nil)
+}
+
+// DB is an agent's database opened for reading. Close also removes the copy
+// a database in WSL was read from.
+type DB struct {
+	*sql.DB
+	cleanup func()
+}
+
+func (db *DB) Close() error {
+	err := db.DB.Close()
+	if db.cleanup != nil {
+		db.cleanup()
+	}
+	return err
+}
+
+func open(dsn string, cleanup func()) (*DB, error) {
+	db, err := sql.Open("sqlite", dsn)
+	if err == nil {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if err = db.Ping(); err != nil {
+			_ = db.Close()
+		}
+	}
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+	return &DB{DB: db, cleanup: cleanup}, nil
+}
+
+// openSnapshot opens a copy of the database at path and its write-ahead log.
+// The copy is opened writable, which only lets SQLite fold the log into the
+// copy and build its index beside it; the original is never opened.
+func openSnapshot(path string) (*DB, error) {
+	dir, err := os.MkdirTemp("", "tokitoki-agentdb-")
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	copyPath := filepath.Join(dir, filepath.Base(path))
+	if err := copyFile(path, copyPath); err != nil {
+		cleanup()
 		return nil, err
 	}
-	return db, nil
+	if err := copyFile(path+"-wal", copyPath+"-wal"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		cleanup()
+		return nil, err
+	}
+	return open(sqliteURI(copyPath), cleanup)
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from) // #nosec G304 -- an agent database the scan was pointed at
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(to) // #nosec G304 -- inside our own temporary directory
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// sqliteURI names a database file as the "file:" URI SQLite opens it by. An
+// absolute path gets the empty authority, file:///home/me/a.db or
+// file:///C:/me/a.db, and a UNC path keeps its two leading slashes after it,
+// file:////wsl$/Ubuntu/home/me/a.db: written as file://wsl$/... the share
+// would be read as an authority, which SQLite refuses. The characters a URI
+// gives a meaning to are escaped so a directory named "a#b" or "50%" opens.
+func sqliteURI(path string) string {
+	slashed := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(path))
+	if !filepath.IsAbs(path) && !strings.HasPrefix(slashed, "/") {
+		return "file:" + slashed
+	}
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	return "file://" + slashed
 }
 
 func SqlString(value any) string {
