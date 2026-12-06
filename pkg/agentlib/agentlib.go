@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/agentdb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/cli"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/deviceauth"
@@ -596,9 +597,15 @@ const (
 	housekeepInterval = 24 * time.Hour
 )
 
+// staleSnapshotAge is how old a database copy in the temporary directory must
+// be to count as abandoned. A scan holds one for seconds; an hour leaves room
+// for a development build, with a data lock of its own, reading one now.
+const staleSnapshotAge = time.Hour
+
 // housekeep keeps the data directory from growing without bound: once a day
 // it drops events older than the retention period, gives the space they held
-// back to the disk, and removes files an older binary left behind. It rides
+// back to the disk, and removes files an older binary left behind, and the
+// database copies a killed scan left in the temporary directory. It rides
 // on the scan because every front-end runs one, and under the scan's data
 // lock so no other process is ingesting meanwhile.
 //
@@ -619,6 +626,7 @@ func (c *Client) housekeep(usageDB *usagedb.DB) {
 		c.logger.Warn("housekeeping: compact failed", "error", err)
 	}
 	store.RemoveLegacyFiles(c.dataDir)
+	agentdb.RemoveStaleSnapshots(staleSnapshotAge)
 	c.logger.Info("housekeeping finished", "pruned", pruned, "compacted", compacted)
 }
 

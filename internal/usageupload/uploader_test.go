@@ -14,6 +14,7 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
@@ -65,6 +66,10 @@ func TestUploadUsesStampedServer(t *testing.T) {
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
 			t.Fatalf("authorization header = %q, want bearer token", got)
+		}
+		// Absent on a machine with no identity, never present and empty.
+		if got, sent := r.Header.Get(machineid.Header), len(r.Header.Values(machineid.Header)) > 0; got != machineid.ID() || sent != (machineid.ID() != "") {
+			t.Fatalf("machine id header = %q (sent %v), want %q", got, sent, machineid.ID())
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(Response{

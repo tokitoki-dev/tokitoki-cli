@@ -571,3 +571,79 @@ func TestStoppedDistributionDoesNotFailTheScan(t *testing.T) {
 		t.Fatal("a failure outside WSL must still fail the scan")
 	}
 }
+
+// TestSnapshotDatabasesAreReadOncePerInterval: a database read from a copy is
+// passed over until its turn comes round again, its log with it, while a
+// transcript beside it is read on every scan.
+func TestSnapshotDatabasesAreReadOncePerInterval(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "state.vscdb")
+	if err := os.WriteFile(database, []byte("SQLite format 3\x00rest"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := usagedb.Open(filepath.Join(dir, "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Both files stay fresh from a write, so nothing but the interval can
+	// make the scanner call either unchanged.
+	provider := &multiFilterProvider{files: []string{database, database + "-wal", transcript}}
+	if err := os.WriteFile(database+"-wal", []byte("log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scanner := New(db, provider)
+	scanner.snapshotted = func(path string) bool { return strings.HasPrefix(path, dir) }
+	dirs := map[usage.Provider][]string{usage.ProviderHermes: {dir}}
+	scan := func() []bool {
+		t.Helper()
+		if _, err := scanner.Scan(dirs); err != nil {
+			t.Fatal(err)
+		}
+		return provider.changed
+	}
+
+	if got := scan(); !got[0] || !got[1] || !got[2] {
+		t.Fatalf("first scan: changed = %v, want everything read", got)
+	}
+	if got := scan(); got[0] || got[1] || !got[2] {
+		t.Fatalf("second scan: changed = %v, want the database and its log passed over, the transcript read", got)
+	}
+	scanner.snapshotEvery = 0
+	if got := scan(); !got[0] || !got[1] || !got[2] {
+		t.Fatalf("scan after the interval: changed = %v, want everything read", got)
+	}
+
+	scanner.snapshotEvery = snapshotInterval
+	scanner.snapshotted = func(string) bool { return false }
+	if got := scan(); !got[0] || !got[1] {
+		t.Fatalf("a database read in place: changed = %v, want it never held back", got)
+	}
+}
+
+// multiFilterProvider asks the scanner's filter about several files a scan.
+type multiFilterProvider struct {
+	files   []string
+	filter  usage.FileFilter
+	changed []bool
+}
+
+func (p *multiFilterProvider) Provider() usage.Provider { return usage.ProviderHermes }
+
+func (p *multiFilterProvider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider {
+	p.filter = filter
+	return p
+}
+
+func (p *multiFilterProvider) Entries() ([]usage.Entry, error) {
+	p.changed = p.changed[:0]
+	for _, file := range p.files {
+		p.changed = append(p.changed, p.filter(file))
+	}
+	return nil, nil
+}

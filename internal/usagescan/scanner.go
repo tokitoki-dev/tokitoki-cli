@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/agentdb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/project"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/amp"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/antigravity"
@@ -44,7 +45,25 @@ type Scanner struct {
 	// Logger receives warnings about project identity files that exist but
 	// cannot be read. Nil discards them.
 	Logger *slog.Logger
+
+	// snapshotted and snapshotEvery are agentdb.ReadsSnapshot and
+	// snapshotInterval; fields so tests can stand in.
+	snapshotted   func(path string) bool
+	snapshotEvery time.Duration
 }
+
+// snapshotInterval is the least time between two reads of one database that
+// is read from a copy (see agentdb.OpenSQLite). An agent left running writes
+// to its database all the time, so every scan finds it changed, and every
+// read copies the whole file out of the distribution to pick up a few rows.
+// Reading it this often at most costs nothing but minutes: a database passed
+// over keeps its recorded state and its cursors, and the next read that is
+// due takes everything written since.
+const snapshotInterval = 10 * time.Minute
+
+// snapshotKeyPrefix starts the meta keys that hold when each such database
+// was last read.
+const snapshotKeyPrefix = "wsl-snapshot:"
 
 // Result describes how many usage events were processed for each provider.
 type Result struct {
@@ -88,8 +107,10 @@ func New(db *usagedb.DB, providers ...usageprovider.Provider) *Scanner {
 		providers = DefaultProviders()
 	}
 	scanner := &Scanner{
-		db:        db,
-		providers: make(map[usage.Provider]usageprovider.Provider, len(providers)),
+		db:            db,
+		providers:     make(map[usage.Provider]usageprovider.Provider, len(providers)),
+		snapshotted:   agentdb.ReadsSnapshot,
+		snapshotEvery: snapshotInterval,
 	}
 	for _, provider := range providers {
 		scanner.registerProvider(provider)
@@ -185,6 +206,7 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 	pending := make(map[string]usagedb.FileState)
 	started := time.Now()
 	if filterable, ok := configured.(filterConfiguredProvider); ok && scanned != nil {
+		due := make(map[string]bool)
 		configured = filterable.WithFileFilter(func(path string) bool {
 			info, err := os.Stat(path)
 			if err != nil || info.IsDir() {
@@ -192,6 +214,11 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 			}
 			state := usagedb.FileState{Size: info.Size(), MtimeNS: info.ModTime().UnixNano()}
 			if previous, ok := scanned[path]; ok && unchanged(previous, state) {
+				return false
+			}
+			// Passed over before its state is recorded, so it is still
+			// changed the next time it is asked about.
+			if !s.snapshotDue(path, due) {
 				return false
 			}
 			if settled(info.ModTime(), started) {
@@ -236,6 +263,35 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 // offset behind its size while still being unchanged.
 func unchanged(previous, current usagedb.FileState) bool {
 	return previous.Size == current.Size && previous.MtimeNS == current.MtimeNS
+}
+
+// snapshotDue reports whether a changed file may be read now. Every file may
+// but a database read from a copy, which is read once per snapshotEvery.
+//
+// A database is asked about twice in one scan, as itself and as its
+// write-ahead log (agentdb.SQLiteChanged). Both get the one answer, kept in
+// decided: the first question claims the turn, and asking again would find it
+// taken.
+func (s *Scanner) snapshotDue(path string, decided map[string]bool) bool {
+	database := strings.TrimSuffix(path, "-wal")
+	if !s.snapshotted(database) {
+		return true
+	}
+	if due, ok := decided[database]; ok {
+		return due
+	}
+	// Agents inside a distribution keep transcripts there too. Those are read
+	// in place from where the last read stopped, and are never held back.
+	if database == path && !agentdb.IsSQLiteFile(path) {
+		return true
+	}
+	due, err := s.db.Due(snapshotKeyPrefix+database, s.snapshotEvery)
+	if err != nil {
+		// Reading too often is wasted work; not reading is lost data.
+		due = true
+	}
+	decided[database] = due
+	return due
 }
 
 // unsettledFor is how long after a file's last write its size and mtime are

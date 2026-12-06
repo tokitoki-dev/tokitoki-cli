@@ -20,6 +20,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
@@ -331,6 +332,10 @@ func uploadBatch(ctx context.Context, settings agent.Settings, events []usage.En
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("User-Agent", buildinfo.UserAgent())
+	// Which machine is uploading. The server decides whose workspace a
+	// machine's events belong to, and the hostname in the body cannot answer
+	// that: it is a label the user may rename or share between two machines.
+	machineid.SetHeader(req)
 	if settings.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+settings.APIKey)
 	}

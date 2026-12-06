@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestSQLiteURI(t *testing.T) {
@@ -99,5 +100,57 @@ func TestSnapshotReadsTheLogAndCleansUp(t *testing.T) {
 	}
 	if copies, _ := filepath.Glob(filepath.Join(tmp, "tokitoki-agentdb-*")); len(copies) != 0 {
 		t.Fatalf("Close left %q behind", copies)
+	}
+}
+
+// TestRemoveStaleSnapshots: an old copy is removed, a recent one and anything
+// that is not a copy are left alone.
+func TestRemoveStaleSnapshots(t *testing.T) {
+	temp := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, temp)
+	}
+	old := filepath.Join(temp, snapshotPrefix+"old")
+	recent := filepath.Join(temp, snapshotPrefix+"recent")
+	other := filepath.Join(temp, "someone-elses")
+	for _, dir := range []string{old, recent, other} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state.db"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	for _, dir := range []string{old, other} {
+		if err := os.Chtimes(dir, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	RemoveStaleSnapshots(time.Hour)
+
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("the abandoned copy is still there (%v)", err)
+	}
+	for _, dir := range []string{recent, other} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s was removed: %v", filepath.Base(dir), err)
+		}
+	}
+}
+
+func TestIsSQLiteFile(t *testing.T) {
+	dir := t.TempDir()
+	database := filepath.Join(dir, "state.vscdb")
+	if err := os.WriteFile(database, []byte("SQLite format 3\x00..."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !IsSQLiteFile(database) || IsSQLiteFile(transcript) || IsSQLiteFile(filepath.Join(dir, "missing")) {
+		t.Fatal("want only the file that begins as a database does")
 	}
 }

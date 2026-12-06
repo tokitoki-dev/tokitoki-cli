@@ -50,10 +50,56 @@ func floatValue(value any) (float64, bool) {
 // write-ahead log are copied to a temporary directory together, the copy is
 // opened, and Close removes it.
 func OpenSQLite(path string) (*DB, error) {
-	if _, inWSL := wsl.Root(path); inWSL {
+	if ReadsSnapshot(path) {
 		return openSnapshot(path)
 	}
 	return open(sqliteURI(path)+"?mode=ro", nil)
+}
+
+// ReadsSnapshot reports whether OpenSQLite reads the database at path from a
+// copy. A copy costs the whole file every time, however little of it is new,
+// which is what a caller deciding how often to open one needs to know.
+func ReadsSnapshot(path string) bool {
+	_, inWSL := wsl.Root(path)
+	return inWSL
+}
+
+// snapshotPrefix names the temporary directories copies are made in.
+const snapshotPrefix = "tokitoki-agentdb-"
+
+// RemoveStaleSnapshots deletes copies left behind by a process that never
+// reached Close: killed mid-scan, or crashed. Nothing else would, and each is
+// as large as the database it was made from. olderThan keeps it away from a
+// copy another process is reading right now.
+func RemoveStaleSnapshots(olderThan time.Duration) {
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), snapshotPrefix) {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > olderThan {
+			_ = os.RemoveAll(filepath.Join(os.TempDir(), entry.Name()))
+		}
+	}
+}
+
+// sqliteMagic is how every SQLite database file begins.
+const sqliteMagic = "SQLite format 3\x00"
+
+// IsSQLiteFile reports whether the file at path is a SQLite database, by its
+// first bytes rather than its name: agents name theirs .db, .sqlite, .vscdb.
+func IsSQLiteFile(path string) bool {
+	file, err := os.Open(path) // #nosec G304 -- an agent file the scan was pointed at
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	header := make([]byte, len(sqliteMagic))
+	_, err = io.ReadFull(file, header)
+	return err == nil && string(header) == sqliteMagic
 }
 
 // DB is an agent's database opened for reading. Close also removes the copy
@@ -93,7 +139,7 @@ func open(dsn string, cleanup func()) (*DB, error) {
 // The copy is opened writable, which only lets SQLite fold the log into the
 // copy and build its index beside it; the original is never opened.
 func openSnapshot(path string) (*DB, error) {
-	dir, err := os.MkdirTemp("", "tokitoki-agentdb-")
+	dir, err := os.MkdirTemp("", snapshotPrefix)
 	if err != nil {
 		return nil, err
 	}
