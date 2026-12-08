@@ -21,6 +21,7 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/applog"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/logship"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/project"
@@ -30,7 +31,6 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagestats"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 const (
@@ -219,7 +219,7 @@ func runSyncCommand(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	syncCtx, cancel := context.WithTimeout(ctx, agentlib.DefaultUploadTimeout)
+	syncCtx, cancel := context.WithTimeout(ctx, client.DefaultUploadTimeout)
 	syncErr := runSync(syncCtx, runFlags.providerDirs, os.Stdout)
 	cancel()
 
@@ -319,13 +319,13 @@ func runHeartbeat(args []string) int {
 	// makes. Deferred so it counts the install whether or not the send fails.
 	defer telemetry.MaybePing(defaultLogger(), usageupload.BaseURL())
 
-	client, err := agentlib.New(agentlib.Options{Logger: defaultLogger()})
+	c, err := client.New(client.Options{Logger: defaultLogger()})
 	if err != nil {
 		return fail(defaultLogger(), err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), agentlib.DefaultUploadTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), client.DefaultUploadTimeout)
 	defer cancel()
-	err = client.SendHeartbeat(ctx, agentlib.Heartbeat{
+	err = c.SendHeartbeat(ctx, client.Heartbeat{
 		SourceType:     *sourceType,
 		Provider:       *provider,
 		Client:         *clientName,
@@ -368,7 +368,7 @@ func heartbeatTime(unixSeconds float64) time.Time {
 func parseRunFlags(args []string) (workerFlags, bool) {
 	flags := flag.NewFlagSet("tokitoki", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	checkUpdate := flags.Bool("check-update", false, "self-update after the sync, at most once per 12h")
 	if err := flags.Parse(args); err != nil {
@@ -390,8 +390,8 @@ func parseRunFlags(args []string) (workerFlags, bool) {
 	}, true
 }
 
-func runSync(ctx context.Context, providerDirs map[agentlib.Provider][]string, out io.Writer) error {
-	client, err := agentlib.New(agentlib.Options{Logger: defaultLogger()})
+func runSync(ctx context.Context, providerDirs map[client.Provider][]string, out io.Writer) error {
+	c, err := client.New(client.Options{Logger: defaultLogger()})
 	if err != nil {
 		return err
 	}
@@ -399,13 +399,13 @@ func runSync(ctx context.Context, providerDirs map[agentlib.Provider][]string, o
 	// queued, which is exactly what a sync without an API key does. Calling
 	// Scan rather than Sync is the whole difference: the queue keeps filling,
 	// so enabling uploads later sends everything collected in between.
-	if store.UploadDisabled(client.DataDir()) {
-		if err := client.Scan(agentlib.SyncOptions{ProviderDirs: providerDirs}); err != nil {
+	if store.UploadDisabled(c.DataDir()) {
+		if err := c.Scan(client.SyncOptions{ProviderDirs: providerDirs}); err != nil {
 			return err
 		}
 		return writeJSON(out, map[string]bool{"ok": true})
 	}
-	if err := client.Sync(ctx, agentlib.SyncOptions{ProviderDirs: providerDirs}); err != nil {
+	if err := c.Sync(ctx, client.SyncOptions{ProviderDirs: providerDirs}); err != nil {
 		return err
 	}
 	return writeJSON(out, map[string]bool{"ok": true})
@@ -418,13 +418,13 @@ func runSet(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
 	switch args[0] {
 	case "key":
-		if err := client.SetAPIKey(args[1]); err != nil {
+		if err := c.SetAPIKey(args[1]); err != nil {
 			return fail(logger, err)
 		}
 		// Unthrottled: has_api_key flipping to true is the funnel transition
@@ -432,7 +432,7 @@ func runSet(args []string) int {
 		// today.
 		telemetry.Ping(logger, usageupload.BaseURL())
 	case "hostname":
-		if err := client.SetHostname(args[1]); err != nil {
+		if err := c.SetHostname(args[1]); err != nil {
 			return fail(logger, err)
 		}
 	}
@@ -449,7 +449,7 @@ func runGet(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -457,15 +457,15 @@ func runGet(args []string) int {
 	var value string
 	switch args[0] {
 	case "key":
-		value, err = client.GetAPIKey()
+		value, err = c.GetAPIKey()
 	case "hostname":
-		value, err = client.Hostname()
+		value, err = c.Hostname()
 	case "dashboard-url":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		value, err = client.DashboardURL(ctx)
+		value, err = c.DashboardURL(ctx)
 	}
 	if err != nil {
 		return fail(logger, err)
@@ -494,7 +494,7 @@ func runVerify(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -510,9 +510,9 @@ func runVerify(args []string) int {
 	// front-ends can verify a candidate before saving it.
 	var valid bool
 	if len(args) == 2 {
-		valid, err = client.VerifyAPIKeyValue(ctx, args[1])
+		valid, err = c.VerifyAPIKeyValue(ctx, args[1])
 	} else {
-		valid, err = client.VerifyAPIKey(ctx)
+		valid, err = c.VerifyAPIKey(ctx)
 	}
 	if err != nil {
 		return fail(logger, err)
@@ -539,7 +539,7 @@ func runToday(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -549,7 +549,7 @@ func runToday(args []string) int {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	report, err := client.Today(ctx, strings.TrimSpace(*project))
+	report, err := c.Today(ctx, strings.TrimSpace(*project))
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -686,7 +686,7 @@ func runScanDirs(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: tokitoki scan-dirs")
 		return 2
 	}
-	for _, dir := range agentlib.ScanDirs() {
+	for _, dir := range client.ScanDirs() {
 		fmt.Fprintln(os.Stdout, dir)
 	}
 	return 0
@@ -783,7 +783,7 @@ func runUpdate(args []string) int {
 }
 
 type workerFlags struct {
-	providerDirs map[agentlib.Provider][]string
+	providerDirs map[client.Provider][]string
 	// explicitDirs records whether providerDirs came from --provider-dir
 	// rather than the built-in defaults. Installed units only bake explicit
 	// dirs into ExecStart: defaults must resolve from the service user's
@@ -819,7 +819,7 @@ func runServiceWorker(args []string) int {
 func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 	logger := defaultLogger()
 
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		logger.Error("tokitoki worker failed to start", "error", err)
 		return 1
@@ -838,7 +838,7 @@ func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 	go func() {
 		defer wg.Done()
 		runIntervalLoop(workerCtx, flags.interval, func(context.Context) {
-			if err := client.Scan(agentlib.SyncOptions{ProviderDirs: flags.providerDirs}); err != nil {
+			if err := c.Scan(client.SyncOptions{ProviderDirs: flags.providerDirs}); err != nil {
 				logFailure(logger, "tokitoki scan failed", err)
 			}
 			telemetry.MaybePing(logger, usageupload.BaseURL())
@@ -850,10 +850,10 @@ func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 		runIntervalLoop(workerCtx, flags.uploadInterval, func(runCtx context.Context) {
 			// Checked every tick, not once at start: flipping the switch
 			// takes effect on a running service without restarting it.
-			if store.UploadDisabled(client.DataDir()) {
+			if store.UploadDisabled(c.DataDir()) {
 				return
 			}
-			if err := client.Upload(runCtx); err != nil {
+			if err := c.Upload(runCtx); err != nil {
 				logFailure(logger, "tokitoki upload failed", err)
 			}
 			// The service is one long run with no finish to hang this on, so
@@ -882,7 +882,7 @@ func runIntervalLoop(ctx context.Context, interval time.Duration, work func(cont
 	defer ticker.Stop()
 
 	for {
-		runCtx, cancel := context.WithTimeout(ctx, agentlib.DefaultUploadTimeout)
+		runCtx, cancel := context.WithTimeout(ctx, client.DefaultUploadTimeout)
 		work(runCtx)
 		cancel()
 
@@ -943,7 +943,7 @@ func runService(args []string) int {
 func parseWorkerFlags(name string, args []string) (workerFlags, bool) {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	interval := flags.Duration("interval", defaultSyncInterval, "scan interval")
 	uploadInterval := flags.Duration("upload-interval", defaultUploadInterval, "queue drain interval")
@@ -973,7 +973,7 @@ func parseWorkerFlags(name string, args []string) (workerFlags, bool) {
 func parseServiceFlags(args []string) (workerFlags, bool, bool) {
 	flags := flag.NewFlagSet("tokitoki service", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	interval := flags.Duration("interval", defaultSyncInterval, "sync interval")
 	system := flags.Bool("system", false, "install as a system service instead of a user service")
@@ -1002,11 +1002,11 @@ func parseServiceFlags(args []string) (workerFlags, bool, bool) {
 }
 
 type providerDirFlags struct {
-	dirs map[agentlib.Provider][]string
+	dirs map[client.Provider][]string
 	set  bool
 }
 
-func newProviderDirFlags(defaults map[agentlib.Provider][]string) *providerDirFlags {
+func newProviderDirFlags(defaults map[client.Provider][]string) *providerDirFlags {
 	return &providerDirFlags{dirs: copyProviderDirs(defaults)}
 }
 
@@ -1025,14 +1025,14 @@ func (f *providerDirFlags) Set(value string) error {
 		return fmt.Errorf("provider directory must use provider=dir")
 	}
 	if !f.set {
-		f.dirs = make(map[agentlib.Provider][]string)
+		f.dirs = make(map[client.Provider][]string)
 		f.set = true
 	}
-	f.dirs[agentlib.Provider(provider)] = append(f.dirs[agentlib.Provider(provider)], dir)
+	f.dirs[client.Provider(provider)] = append(f.dirs[client.Provider(provider)], dir)
 	return nil
 }
 
-func (f *providerDirFlags) ProviderDirs() map[agentlib.Provider][]string {
+func (f *providerDirFlags) ProviderDirs() map[client.Provider][]string {
 	if f == nil {
 		return nil
 	}
@@ -1053,9 +1053,9 @@ func serviceArguments(flags workerFlags) []string {
 	return append(args, "--interval", flags.interval.String())
 }
 
-func providerDirArgs(providerDirs map[agentlib.Provider][]string) []string {
+func providerDirArgs(providerDirs map[client.Provider][]string) []string {
 	values := make([]string, 0)
-	providers := make([]agentlib.Provider, 0, len(providerDirs))
+	providers := make([]client.Provider, 0, len(providerDirs))
 	for provider := range providerDirs {
 		providers = append(providers, provider)
 	}
@@ -1074,8 +1074,8 @@ func providerDirArgs(providerDirs map[agentlib.Provider][]string) []string {
 	return values
 }
 
-func copyProviderDirs(providerDirs map[agentlib.Provider][]string) map[agentlib.Provider][]string {
-	copied := make(map[agentlib.Provider][]string, len(providerDirs))
+func copyProviderDirs(providerDirs map[client.Provider][]string) map[client.Provider][]string {
+	copied := make(map[client.Provider][]string, len(providerDirs))
 	for provider, dirs := range providerDirs {
 		for _, dir := range dirs {
 			if dir != "" {
@@ -1517,7 +1517,7 @@ func failureLevel(err error) slog.Level {
 	var status *usageupload.StatusError
 	var transport *url.Error
 	switch {
-	case errors.Is(err, agentlib.ErrMissingAPIKey),
+	case errors.Is(err, client.ErrMissingAPIKey),
 		errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.As(err, &status),
@@ -1529,7 +1529,7 @@ func failureLevel(err error) slog.Level {
 
 func fail(logger *slog.Logger, err error) int {
 	logFailure(logger, "tokitoki failed", err)
-	if errors.Is(err, agentlib.ErrMissingAPIKey) {
+	if errors.Is(err, client.ErrMissingAPIKey) {
 		return exitNoAPIKey
 	}
 	return 1

@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 func TestRunUploadSwitchTogglesSentinel(t *testing.T) {
@@ -237,7 +237,7 @@ func TestWorkerLoopHonoursSwitchWithoutRestart(t *testing.T) {
 	defer cancel()
 
 	flags := workerFlags{
-		providerDirs:   map[agentlib.Provider][]string{agentlib.ProviderClaude: {claudeDir}},
+		providerDirs:   map[client.Provider][]string{client.ProviderClaude: {claudeDir}},
 		interval:       20 * time.Millisecond,
 		uploadInterval: 20 * time.Millisecond,
 	}

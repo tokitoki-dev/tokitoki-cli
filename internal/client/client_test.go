@@ -1,4 +1,4 @@
-package agentlib
+package client
 
 import (
 	"context"

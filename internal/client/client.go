@@ -1,6 +1,7 @@
-// Package agentlib exposes Tokitoki's local usage sync engine for native
-// front-ends.
-package agentlib
+// Package client is the core of the tokitoki command: its settings, scanning
+// agent logs into the local database, uploading what is queued, heartbeats,
+// and the questions it asks the server.
+package client
 
 import (
 	"cmp"

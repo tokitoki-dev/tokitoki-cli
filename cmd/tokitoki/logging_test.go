@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 // Error is reserved for an install that is broken and that only this machine
@@ -24,7 +24,7 @@ func TestFailureLevelKeepsErrorForLocalFaults(t *testing.T) {
 	status := &usageupload.StatusError{Code: 401, Status: "401 Unauthorized"}
 
 	warnings := map[string]error{
-		"no api key":           agentlib.ErrMissingAPIKey,
+		"no api key":           client.ErrMissingAPIKey,
 		"network down":         transport,
 		"server said 401":      status,
 		"server said 500":      &usageupload.StatusError{Code: 500, Status: "500 Internal Server Error"},

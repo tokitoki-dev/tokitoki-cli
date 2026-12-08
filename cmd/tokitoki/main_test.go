@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 func TestParseRunFlagsDefaultsToProviderDirs(t *testing.T) {
@@ -27,13 +27,13 @@ func TestParseRunFlagsDefaultsToProviderDirs(t *testing.T) {
 	if !ok {
 		t.Fatal("parseRunFlags() ok = false, want true")
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
+	if got := flags.providerDirs[client.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
 		t.Fatalf("claude dirs = %#v, want the default home dir, then the desktop app's", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
+	if got := flags.providerDirs[client.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
 		t.Fatalf("codex dirs = %#v, want default home dir", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderAmp]; len(got) != 1 || got[0] != filepath.Join(home, ".local", "share", "amp") {
+	if got := flags.providerDirs[client.ProviderAmp]; len(got) != 1 || got[0] != filepath.Join(home, ".local", "share", "amp") {
 		t.Fatalf("amp dirs = %#v, want default home dir", got)
 	}
 }
@@ -52,10 +52,10 @@ func TestParseRunFlagsUsesExplicitProviderDirs(t *testing.T) {
 	if !ok {
 		t.Fatal("parseRunFlags() ok = false, want true")
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) != 1 || got[0] != "/tmp/claude" {
+	if got := flags.providerDirs[client.ProviderClaude]; len(got) != 1 || got[0] != "/tmp/claude" {
 		t.Fatalf("claude dirs = %#v, want explicit dir", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != "/tmp/codex" {
+	if got := flags.providerDirs[client.ProviderCodex]; len(got) != 1 || got[0] != "/tmp/codex" {
 		t.Fatalf("codex dirs = %#v, want explicit dir", got)
 	}
 }
@@ -453,13 +453,13 @@ func TestParseWorkerFlagsDefaultsToProviderDirs(t *testing.T) {
 	if flags.interval != 30*time.Second {
 		t.Fatalf("interval = %s, want 30s", flags.interval)
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
+	if got := flags.providerDirs[client.ProviderClaude]; len(got) == 0 || got[0] != filepath.Join(home, ".claude") || !slices.Contains(got, filepath.Join(home, "AppData", "Roaming", "Claude")) {
 		t.Fatalf("claude dirs = %#v, want the default home dir, then the desktop app's", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
+	if got := flags.providerDirs[client.ProviderCodex]; len(got) != 1 || got[0] != filepath.Join(home, ".codex") {
 		t.Fatalf("codex dirs = %#v, want default home dir", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderAmp]; len(got) != 1 || got[0] != filepath.Join(home, ".local", "share", "amp") {
+	if got := flags.providerDirs[client.ProviderAmp]; len(got) != 1 || got[0] != filepath.Join(home, ".local", "share", "amp") {
 		t.Fatalf("amp dirs = %#v, want default home dir", got)
 	}
 }
@@ -477,10 +477,10 @@ func TestParseServiceFlagsSupportsSystemInstall(t *testing.T) {
 	if userService {
 		t.Fatal("userService = true, want false with --system")
 	}
-	if got := flags.providerDirs[agentlib.ProviderClaude]; len(got) != 1 || got[0] != "/tmp/claude" {
+	if got := flags.providerDirs[client.ProviderClaude]; len(got) != 1 || got[0] != "/tmp/claude" {
 		t.Fatalf("claude dirs = %#v, want explicit dir", got)
 	}
-	if got := flags.providerDirs[agentlib.ProviderCodex]; len(got) != 1 || got[0] != "/tmp/codex" {
+	if got := flags.providerDirs[client.ProviderCodex]; len(got) != 1 || got[0] != "/tmp/codex" {
 		t.Fatalf("codex dirs = %#v, want explicit dir", got)
 	}
 	if flags.interval != time.Minute {
