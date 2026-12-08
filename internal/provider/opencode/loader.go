@@ -85,11 +85,16 @@ func (e Engine) Entries(paths []string, filter usage.FileFilter, cursors usage.R
 }
 
 func loadEntries(e Engine, paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	entriesByID := make(map[string]usage.Entry)
 	for _, root := range paths {
 		rootEntries, err := loadRoot(e, root, filter, cursors)
 		if err != nil {
-			return nil, err
+			skipped.Add(root, err)
+			// What the root's other files held is still good.
+			if usage.Fatal(err) {
+				continue
+			}
 		}
 		for _, entry := range rootEntries {
 			if entry.ID == "" {
@@ -105,10 +110,11 @@ func loadEntries(e Engine, paths []string, filter usage.FileFilter, cursors usag
 		entries = append(entries, entry)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	info, err := os.Stat(root)
 	if err != nil {
 		return nil, nil
@@ -130,7 +136,8 @@ func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowC
 	for _, dbPath := range dbPaths(e, root) {
 		dbEntries, err := loadDatabase(e, dbPath, filter, cursors)
 		if err != nil {
-			return nil, err
+			skipped.Add(dbPath, err)
+			continue
 		}
 		for _, entry := range dbEntries {
 			if entry.ID != "" {
@@ -157,7 +164,8 @@ func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowC
 		}
 		legacy, err := loadLegacyFile(e, file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range legacy {
 			if entry.ID != "" && seenIDs[entry.ID] {
@@ -170,7 +178,7 @@ func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowC
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // dbPaths lists the databases in a data root. OpenCode ships release

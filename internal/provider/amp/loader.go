@@ -14,6 +14,7 @@ import (
 )
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := make([]string, 0)
 	for _, path := range paths {
 		if info, err := os.Stat(path); err == nil && !info.IsDir() {
@@ -34,12 +35,13 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	for _, file := range files {
 		fileEntries, err := parseThreadFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		entries = append(entries, fileEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func parseThreadFile(path string) ([]usage.Entry, error) {

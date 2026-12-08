@@ -2,7 +2,6 @@ package antigravity
 
 import (
 	"database/sql"
-	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -162,6 +161,7 @@ func conversationSources(roots []string) []source {
 
 // loadEntries reads every conversation that changed since the previous scan.
 func loadEntries(roots []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	entries := make([]usage.Entry, 0)
 	for _, src := range conversationSources(roots) {
 		if !agentdb.SQLiteChanged(src.path, filter) {
@@ -171,7 +171,7 @@ func loadEntries(roots []string, filter usage.FileFilter) ([]usage.Entry, error)
 		if err != nil {
 			// One database that cannot be read — locked, cut short, or of a
 			// layout not seen before — must not hide the others.
-			slog.Debug("antigravity conversation skipped", "path", src.path, "error", err)
+			skipped.Add(src.path, err)
 			continue
 		}
 		if conv == nil {
@@ -179,7 +179,7 @@ func loadEntries(roots []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 		entries = append(entries, conv.entries()...)
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // readConversation reads one database. It returns nil for a database that is

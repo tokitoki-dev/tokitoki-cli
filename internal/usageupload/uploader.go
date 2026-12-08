@@ -380,8 +380,9 @@ func uploadEndpoint() string {
 }
 
 // BaseURL is the Tokitoki server every subsystem talks to — usage uploads and
-// update checks alike. It is fixed at build time (config.ServerURL); nothing
-// in the environment changes it.
+// update checks alike: config.ServerURL, which is production unless the data
+// directory's config/server_url names another. Nothing in the environment
+// changes it.
 func BaseURL() string {
 	return strings.TrimRight(strings.TrimSpace(config.ServerURL), "/")
 }

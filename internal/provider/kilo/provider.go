@@ -41,8 +41,8 @@ func (p Provider) WithRowCursors(cursors usage.RowCursors) usageprovider.Provide
 // Entries loads normalized Kilo usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
 	entries, err := opencode.Kilo.Entries(p.Paths(), p.Filter(), p.Cursors())
-	if err != nil {
+	if usage.Fatal(err) {
 		return nil, err
 	}
-	return usageprovider.SortEntriesByTimestampDesc(entries), nil
+	return usageprovider.SortEntriesByTimestampDesc(entries), err
 }

@@ -701,3 +701,14 @@ func TestDefaultProviderDirsFollowDataHomeSettings(t *testing.T) {
 		t.Error("a relative XDG_DATA_HOME must be ignored, as the tools ignore it")
 	}
 }
+
+// TestWSLIsOffUnlessSwitchedOn: no WSL home is read by default, nor with any
+// value but "on".
+func TestWSLIsOffUnlessSwitchedOn(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "off": false, "1": false, "true": false, "on": true, " ON ": true} {
+		t.Setenv("TOKITOKI_WSL", value)
+		if got := wslEnabled(); got != want {
+			t.Errorf("TOKITOKI_WSL=%q: enabled = %v, want %v", value, got, want)
+		}
+	}
+}

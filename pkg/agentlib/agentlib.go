@@ -442,9 +442,13 @@ func (c *Client) Sync(ctx context.Context, options SyncOptions) error {
 	}
 
 	// Without a key there is nothing to drain into, so the scan runs alone and
-	// its events wait in the queue for a run that has one.
+	// its events wait in the queue for a run that has one. Uploads switched
+	// off are the same: queued, not sent, until they are switched back on.
 	if settings.APIKey == "" {
 		c.logger.Debug("skip upload; API key is not configured")
+		return c.withDataLock(ingest)
+	}
+	if c.uploadDisabled() {
 		return c.withDataLock(ingest)
 	}
 
@@ -550,6 +554,9 @@ func (c *Client) Upload(ctx context.Context) error {
 	}
 	if settings.APIKey == "" {
 		c.logger.Debug("skip upload; API key is not configured")
+		return nil
+	}
+	if c.uploadDisabled() {
 		return nil
 	}
 
@@ -794,6 +801,9 @@ func (c *Client) enqueue(ctx context.Context, entry usage.Entry) error {
 		c.logger.Debug("skip upload; API key is not configured")
 		return nil
 	}
+	if c.uploadDisabled() {
+		return nil
+	}
 	// An app heartbeat comes every minute for as long as someone is at the
 	// computer. Uploading each would be a request and a server-side batch a
 	// minute for an event that is only ever read in totals, so app heartbeats
@@ -813,6 +823,19 @@ func (c *Client) enqueue(ctx context.Context, entry usage.Entry) error {
 	return usageupload.SyncPending(ctx, settings, usageDB)
 }
 
+// uploadDisabled reports whether the user has switched uploads off
+// (`tokitoki upload disable`). Every path that sends events asks it here,
+// where the sending happens, rather than leaving it to each command: a
+// heartbeat drains the whole queue, so one caller that forgot would send
+// everything collected while uploads were meant to be off.
+func (c *Client) uploadDisabled() bool {
+	if store.UploadDisabled(c.dataDir) {
+		c.logger.Debug("skip upload; uploads are switched off")
+		return true
+	}
+	return false
+}
+
 // AppUploadInterval is the most often app heartbeats set off an upload.
 const AppUploadInterval = 5 * time.Minute
 
@@ -830,8 +853,15 @@ func normalizeProviderDirs(raw map[Provider][]string) map[usage.Provider][]strin
 }
 
 // wslHomes finds the WSL homes to scan; a variable so tests can stand in.
+//
+// Off unless TOKITOKI_WSL=on. Reading a distribution from Windows stores its
+// events under Windows paths, and some providers hash the source path into
+// the event id — so the same events read later by a Tokitoki inside the
+// distribution would upload a second time. Until how WSL is covered is
+// settled, nothing is read from it by default, so no such id ever reaches the
+// server; the switch is there to keep developing and testing it.
 var wslHomes = func() []wsl.Home {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("TOKITOKI_WSL")), "off") {
+	if !wslEnabled() {
 		return nil
 	}
 	var homes []wsl.Home
@@ -841,6 +871,12 @@ var wslHomes = func() []wsl.Home {
 		}
 	}
 	return homes
+}
+
+// wslEnabled reports whether WSL homes are scanned: only when TOKITOKI_WSL
+// is "on".
+func wslEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("TOKITOKI_WSL")), "on")
 }
 
 // ownInstallFresh is how recently a WSL home's own Tokitoki must have written

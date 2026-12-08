@@ -201,7 +201,7 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 	var result ProviderResult
 	configured := providerWithPaths(provider, paths)
 	if streamer, ok := configured.(streamProvider); ok {
-		return s.scanStreaming(streamer, root, scanned)
+		return s.scanStreaming(provider.Provider(), streamer, root, scanned)
 	}
 	pending := make(map[string]usagedb.FileState)
 	started := time.Now()
@@ -231,8 +231,12 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 		configured = seekable.WithRowCursors(tableCursors{scanned: scanned, pending: pending})
 	}
 	entries, err := configured.Entries()
-	if err != nil {
+	unreadable, partial := usage.AsUnreadable(err)
+	if err != nil && !partial {
 		return result, err
+	}
+	if partial {
+		s.passOver(provider.Provider(), unreadable, pending)
 	}
 	s.prepare(entries, root)
 	insert := s.db.InsertEvents
@@ -334,7 +338,7 @@ func fullyConsumed(state usagedb.FileState) bool {
 // the two costs a re-parse of one file, which is wasted work. The reverse
 // order would record progress over events that were never stored, and that is
 // lost data — see UpsertScannedFiles.
-func (s *Scanner) scanStreaming(streamer streamProvider, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
+func (s *Scanner) scanStreaming(providerID usage.Provider, streamer streamProvider, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
 	var result ProviderResult
 
 	// A file whose stat is unchanged holds nothing new. Skipping it here is
@@ -408,7 +412,34 @@ func (s *Scanner) scanStreaming(streamer streamProvider, root string, scanned ma
 		return s.db.UpsertScannedFiles(map[string]usagedb.FileState{path: state})
 	}
 
-	return result, streamer.StreamEntries(resume, emit)
+	err := streamer.StreamEntries(resume, emit)
+	if unreadable, partial := usage.AsUnreadable(err); partial {
+		// Their offsets were never moved, so nothing is left to forget.
+		s.passOver(providerID, unreadable, nil)
+		return result, nil
+	}
+	return result, err
+}
+
+// passOver logs the files a provider could not read and forgets what was
+// noted about them this scan, so the next scan reads them again — the
+// permission fixed, the disk back — rather than taking them for read.
+// A database's state is its file's, its write-ahead log's and its tables'
+// cursors, and all of them go.
+func (s *Scanner) passOver(provider usage.Provider, unreadable *usage.UnreadableFiles, pending map[string]usagedb.FileState) {
+	unreadable.Each(func(path string, err error) {
+		s.log(slog.LevelWarn, "source file skipped", "provider", string(provider), "path", path, "error", err)
+		if pending == nil {
+			return
+		}
+		delete(pending, path)
+		delete(pending, path+"-wal")
+		for key := range pending {
+			if strings.HasPrefix(key, path+"#") {
+				delete(pending, key)
+			}
+		}
+	})
 }
 
 // resolveProjects replaces each entry's project with the one project.Resolve

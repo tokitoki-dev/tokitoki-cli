@@ -14,6 +14,7 @@ import (
 )
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := make([]string, 0)
 	for _, root := range paths {
 		files = append(files, agentdata.CollectFiles(root, isSettingsFile)...)
@@ -25,14 +26,15 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	for _, file := range files {
 		entry, ok, err := parseSettingsFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		if ok {
 			entries = append(entries, entry)
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func isSettingsFile(path string) bool {

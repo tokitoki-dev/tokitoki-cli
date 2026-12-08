@@ -6,21 +6,34 @@ import (
 	"testing"
 )
 
-// A build carrying no stamp is a development one. Stamps get forgotten — by
-// `go test`, `go run`, an IDE, a front-end's build script — and what a
-// forgetful build touches has to be the development directory and the
-// development server, never a user's installed state or production. The
-// installed identity is claimed explicitly by the release targets and checked
-// by the release workflow.
-func TestUnstampedBuildIsADevelopmentBuild(t *testing.T) {
+// The data directory defaults to the development one. Stamps get forgotten —
+// by `go test`, `go run`, an IDE, a front-end's build script — and what a
+// forgetful build touches has to be the development directory, never a
+// user's installed state. The installed identity is claimed explicitly by the
+// release targets and checked by the release workflow.
+func TestUnstampedDataDirIsTheDevelopmentOne(t *testing.T) {
 	if DataDirName != ".tokitoki-dev" {
 		t.Fatalf("DataDirName = %q by default, want .tokitoki-dev: an unstamped build must not own installed state", DataDirName)
 	}
-	if ServerURL != "http://localhost:9093" {
-		t.Fatalf("ServerURL = %q by default, want the development server: an unstamped build must not reach production", ServerURL)
+}
+
+// With no config/server_url, an install reports to production.
+func TestDefaultServerIsProduction(t *testing.T) {
+	if DefaultServerURL != "https://tokitoki.dev" {
+		t.Fatalf("DefaultServerURL = %q, want https://tokitoki.dev", DefaultServerURL)
 	}
-	if err := Validate(); err != nil {
-		t.Fatalf("Validate() error = %v, want the default to be usable", err)
+}
+
+func TestValidServerURL(t *testing.T) {
+	for _, url := range []string{"", "  ", "tokitoki.dev", "ftp://tokitoki.dev", "https://"} {
+		if err := ValidServerURL(url); err == nil {
+			t.Errorf("ValidServerURL(%q) = nil, want a rejection", url)
+		}
+	}
+	for _, url := range []string{"https://tokitoki.dev", "http://localhost:9093", " http://10.0.0.5:9093/ "} {
+		if err := ValidServerURL(url); err != nil {
+			t.Errorf("ValidServerURL(%q) = %v, want nil", url, err)
+		}
 	}
 }
 

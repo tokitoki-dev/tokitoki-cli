@@ -516,8 +516,21 @@ func TestOtherDatabasesAreLeftAlone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "broken.db"), []byte("not a database"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(load(t, root)); got != 0 {
-		t.Errorf("events from databases that are not conversations = %d", got)
+	entries, err := Provider{}.WithPaths([]string{root}).Entries()
+	if len(entries) != 0 {
+		t.Errorf("events from databases that are not conversations = %d", len(entries))
+	}
+	// The file that is no database at all is named, so the scanner can say so
+	// and read it again later; the one that is a database of another kind is
+	// simply not a conversation.
+	unreadable, ok := usage.AsUnreadable(err)
+	if !ok {
+		t.Fatalf("err = %v, want the broken file reported as unreadable", err)
+	}
+	var named []string
+	unreadable.Each(func(path string, _ error) { named = append(named, filepath.Base(path)) })
+	if len(named) != 1 || named[0] != "broken.db" {
+		t.Errorf("unreadable = %v, want only broken.db", named)
 	}
 }
 

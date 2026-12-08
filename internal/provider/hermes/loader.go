@@ -12,6 +12,7 @@ import (
 )
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	dbPaths := agentdb.SqliteDBPaths(paths, "state.db", nil)
 	entries := make([]usage.Entry, 0)
 	for _, dbPath := range dbPaths {
@@ -23,12 +24,13 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 		dbEntries, err := loadDatabase(dbPath)
 		if err != nil {
-			return nil, err
+			skipped.Add(dbPath, err)
+			continue
 		}
 		entries = append(entries, dbEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func loadDatabase(path string) ([]usage.Entry, error) {

@@ -114,6 +114,7 @@ type usageRecord struct {
 }
 
 func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := UsageFiles(paths)
 	entries := make([]usage.Entry, 0)
 	for _, file := range files {
@@ -124,7 +125,8 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 		}
 		fileEntries, err := ReadUsageFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			if projectFilter != "" && entry.Project != projectFilter && entry.ProjectPath != projectFilter {
@@ -133,7 +135,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 			entries = append(entries, entry)
 		}
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func UsageFiles(paths []string) []string {

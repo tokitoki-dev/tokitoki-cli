@@ -66,6 +66,7 @@ func isSessionStateFile(path string) bool {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	roots := resolveDataRoots(paths)
 
 	// What is new in the store: the sessions with rows past each database's
@@ -103,7 +104,8 @@ func loadEntries(paths []string, filter usage.FileFilter, cursors usage.RowCurso
 	for _, file := range files {
 		fileEntries, err := parseOTELFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		exported = append(exported, fileEntries...)
 	}
@@ -159,7 +161,7 @@ func loadEntries(paths []string, filter usage.FileFilter, cursors usage.RowCurso
 		entries = append(entries, entry)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // sessionsInPlay is the sessions this scan says anything about: those with

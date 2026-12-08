@@ -36,11 +36,11 @@ func (Provider) Provider() usage.Provider {
 // Entries loads normalized Codex usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
 	entries, err := LoadEntriesFromPaths(p.paths, "", p.filter)
-	if err != nil {
+	if usage.Fatal(err) {
 		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Timestamp.After(entries[j].Timestamp)
 	})
-	return entries, nil
+	return entries, err
 }

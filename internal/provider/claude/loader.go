@@ -270,6 +270,7 @@ func SummarizeDailyProjects(entries []LoadedEntry) []DailyProjectSummary {
 // the store does on insert; duplicates carry identical content, so which copy
 // survives makes no difference.
 func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage.FileFilter) ([]LoadedEntry, error) {
+	var skipped usage.UnreadableFiles
 	files := UsageFiles(paths, projectFilter)
 	entries := make([]LoadedEntry, 0)
 	seen := make(map[string]bool)
@@ -279,7 +280,8 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 		}
 		fileEntries, err := ReadUsageFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			if projectFilter != "" && entry.Project != projectFilter {
@@ -292,7 +294,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 			entries = append(entries, entry)
 		}
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // UsageFiles lists the transcripts under paths, most recently modified first,

@@ -22,6 +22,7 @@ const fallbackModel = "auto"
 // messages — so usage is aggregated from any record that has it, not by
 // record type.
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	entries := make([]usage.Entry, 0)
 	seen := make(map[string]bool)
 	for _, root := range paths {
@@ -31,7 +32,8 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		for _, file := range files {
 			fileEntries, err := parseSessionFile(file, model)
 			if err != nil {
-				return nil, err
+				skipped.Add(file, err)
+				continue
 			}
 			for _, entry := range fileEntries {
 				if seen[entry.ID] {
@@ -43,7 +45,7 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func parseSessionFile(path, settingsModel string) ([]usage.Entry, error) {

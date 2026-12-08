@@ -21,18 +21,20 @@ func sessionFiles(paths []string) []string {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := agentdata.FilterFiles(sessionFiles(paths), filter)
 
 	entries := make([]usage.Entry, 0)
 	for _, file := range files {
 		fileEntries, _, err := parseSessionFileFrom(file, 0)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		entries = append(entries, fileEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func parseSessionFileFrom(path string, start int64) ([]usage.Entry, int64, error) {

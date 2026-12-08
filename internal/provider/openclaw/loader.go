@@ -16,6 +16,7 @@ import (
 // later entries to "unknown" instead. The state would have to be carried across
 // scans to resume safely, and it is not worth that for this provider's volume.
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := make([]string, 0)
 	for _, path := range paths {
 		files = append(files, agentdata.CollectFiles(path, isSessionFile)...)
@@ -27,12 +28,13 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	for _, file := range files {
 		fileEntries, err := parseSessionFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		entries = append(entries, fileEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func isSessionFile(path string) bool {

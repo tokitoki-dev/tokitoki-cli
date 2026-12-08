@@ -159,8 +159,15 @@ bundle this CLI. The overview lives at
 Work on `dev`; releases are tagged from `main`. See
 [RELEASING.md](RELEASING.md).
 
-Local builds report to `http://localhost:9093` and keep state in
-`~/.tokitoki-dev`; check with `tokitoki server-url` and `tokitoki data-dir`.
+Every build reports to `https://tokitoki.dev` unless its data directory holds
+`config/server_url`, a file with one URL in it. Local builds keep state in
+`~/.tokitoki-dev`, so point them at a development server with:
+
+```sh
+echo http://localhost:9093 > ~/.tokitoki-dev/config/server_url
+```
+
+Check with `tokitoki server-url` and `tokitoki data-dir`.
 
 ## License
 

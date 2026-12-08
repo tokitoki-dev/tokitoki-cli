@@ -14,17 +14,17 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/config/configtest"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
-// The unstamped default is the development server: `go test` builds carry no
-// stamp, and a test that forgets to point itself at a fake must not be able to
-// reach production. See config.ServerURL.
-func TestUnstampedServerURLIsDevelopment(t *testing.T) {
-	if config.ServerURL != "http://localhost:9093" {
-		t.Fatalf("config.ServerURL = %q, want http://localhost:9093", config.ServerURL)
+// A test binary must reach no server until a test points it at a fake: the
+// default is production. See TestMain and configtest.
+func TestTestsReachNoServerByDefault(t *testing.T) {
+	if config.ServerURL != configtest.Unreachable {
+		t.Fatalf("config.ServerURL = %q, want %s", config.ServerURL, configtest.Unreachable)
 	}
 }
 

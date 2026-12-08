@@ -91,15 +91,17 @@ type bubble struct {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter, cursors usage.RowCursors) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	entries := make([]usage.Entry, 0)
 	for _, path := range agentdb.SqliteDBPaths(paths, databaseFile, nil) {
 		loaded, err := loadDatabase(path, filter, cursors)
 		if err != nil {
-			return nil, err
+			skipped.Add(path, err)
+			continue
 		}
 		entries = append(entries, loaded...)
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // loadDatabase reads one database. With cursors it reads only the
@@ -124,7 +126,15 @@ func loadDatabase(path string, filter usage.FileFilter, cursors usage.RowCursors
 		return nil, nil
 	}
 
-	bubbles, err := readBubbles(db, changedComposers(db, path, cursors, time.Now()))
+	// Two passes, so that what is held at once is one conversation, not the
+	// database. The first reads every bubble's outline — which conversation,
+	// which turn, what kind, when — and that decides what each conversation
+	// owns: a bubble copied into a moved conversation is counted where it was
+	// made, which takes all of them to tell. The second reads each
+	// conversation's bubbles whole, makes its events and lets them go. On the
+	// first scan, and the first of each day, that is every bubble in a file
+	// that can run to gigabytes.
+	bubbles, err := readBubbles(db, changedComposers(db, path, cursors, time.Now()), false)
 	if err != nil {
 		return nil, err
 	}
@@ -152,17 +162,43 @@ func loadDatabase(path string, filter usage.FileFilter, cursors usage.RowCursors
 	entries := make([]usage.Entry, 0, len(bubbles))
 	seen := make(map[string]bool, len(bubbles))
 	for _, composer := range composers {
-		own := make([]*bubble, 0, len(byComposer[composer.id]))
+		owned := make(map[string]int, len(byComposer[composer.id]))
 		for _, bubble := range byComposer[composer.id] {
 			if copiedIntoMove(bubble, composer) || seen[bubble.id] {
 				continue
 			}
 			seen[bubble.id] = true
-			own = append(own, bubble)
+			owned[bubble.id] = len(owned)
+		}
+		own, err := ownBubbles(db, composer.id, owned)
+		if err != nil {
+			return nil, err
 		}
 		entries = append(entries, composerEntries(db, path, composer, own, sent)...)
 	}
 	return entries, nil
+}
+
+// ownBubbles reads one conversation's bubbles whole, keeping those it owns,
+// in the order the outline listed them. A bubble gone since the outline was
+// read is simply missing; one written since is left for the next scan, whose
+// cursor starts below it.
+func ownBubbles(db *sql.DB, composer string, owned map[string]int) ([]*bubble, error) {
+	if len(owned) == 0 {
+		return []*bubble{}, nil
+	}
+	whole, err := readBubbles(db, []string{composer}, true)
+	if err != nil {
+		return nil, err
+	}
+	own := make([]*bubble, 0, len(owned))
+	for _, bubble := range whole {
+		if _, ok := owned[bubble.id]; ok {
+			own = append(own, bubble)
+		}
+	}
+	sort.SliceStable(own, func(i, j int) bool { return owned[own[i].id] < owned[own[j].id] })
+	return own, nil
 }
 
 // copiedIntoMove reports whether a bubble is a copy of one made in another
@@ -255,8 +291,9 @@ func bubbleKey(key string) (composer, id string, ok bool) {
 }
 
 // readBubbles reads the bubbles of the named conversations, or of all of
-// them when composers is nil.
-func readBubbles(db *sql.DB, composers []string) ([]*bubble, error) {
+// them when composers is nil. Without whole it keeps each bubble's outline
+// only, dropping the decoded content that is most of its size.
+func readBubbles(db *sql.DB, composers []string, whole bool) ([]*bubble, error) {
 	bubbles := make([]*bubble, 0)
 	read := func(from, to string) error {
 		rows, err := db.Query(`SELECT rowid, key, value FROM `+table+` WHERE key >= ? AND key < ?`, from, to)
@@ -274,6 +311,9 @@ func readBubbles(db *sql.DB, composers []string) ([]*bubble, error) {
 				continue
 			}
 			if bubble, ok := parseBubble(rowid, key, agentdb.SqlString(value)); ok {
+				if !whole {
+					bubble.data, bubble.tool = nil, nil
+				}
 				bubbles = append(bubbles, bubble)
 			}
 		}

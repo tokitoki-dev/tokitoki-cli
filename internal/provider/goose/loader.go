@@ -15,6 +15,7 @@ import (
 )
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	dbPaths := dbPaths(paths)
 	entries := make([]usage.Entry, 0)
 	seen := make(map[string]bool)
@@ -27,7 +28,8 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 		dbEntries, err := loadDatabase(dbPath)
 		if err != nil {
-			return nil, err
+			skipped.Add(dbPath, err)
+			continue
 		}
 		for _, entry := range dbEntries {
 			key := dbPath + ":" + entry.SessionID
@@ -39,7 +41,7 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func dbPaths(paths []string) []string {

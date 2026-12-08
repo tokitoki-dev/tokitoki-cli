@@ -269,3 +269,40 @@ func TestWorkerLoopHonoursSwitchWithoutRestart(t *testing.T) {
 	cancel()
 	<-workerDone
 }
+
+// A heartbeat queues its event but must not upload while uploads are off:
+// its upload would drain the whole queue, including what sync collected.
+func TestHeartbeatWithUploadDisabledQueuesButDoesNotUpload(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeClaudeTranscript(t, home)
+	if code := run([]string{"set", "key", "tokitoki_test_key"}); code != 0 {
+		t.Fatalf("run(set key) = %d, want 0", code)
+	}
+
+	var requests atomic.Int64
+	countingUploadServer(t, &requests)
+
+	if code := run([]string{"upload", "disable"}); code != 0 {
+		t.Fatalf("run(upload disable) = %d, want 0", code)
+	}
+	if code := run([]string{"sync"}); code != 0 {
+		t.Fatalf("run(sync) = %d, want 0", code)
+	}
+	queued := pendingEvents(t, home)
+	for _, args := range [][]string{
+		{"heartbeat", "--editor", "vscode", "--entity", filepath.Join(home, "a.go")},
+		{"heartbeat", "--source-type", "app", "--provider", "Terminal"},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("run(%v) = %d, want 0", args, code)
+		}
+	}
+
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("upload requests while disabled = %d, want 0", got)
+	}
+	if got := pendingEvents(t, home); got != queued+2 {
+		t.Fatalf("pending events = %d, want %d: the scan's and both heartbeats'", got, queued+2)
+	}
+}

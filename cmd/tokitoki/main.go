@@ -68,6 +68,10 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stdout, version)
 		return 0
 	}
+	if err := useConfiguredServer(); err != nil {
+		fmt.Fprintln(os.Stderr, "tokitoki:", err)
+		return 1
+	}
 
 	// Everything past this point does work worth a record. The start and
 	// finish lines bracket it: a start with no finish under the same pid is a
@@ -688,16 +692,30 @@ func runScanDirs(args []string) int {
 	return 0
 }
 
-// runServerURL prints the server this binary reports to. Like the data
-// directory it is fixed at build time and read from nowhere else, so the only
-// way to know where a given binary sends events is to ask it.
+// useConfiguredServer points this run at the server the data directory's
+// config/server_url names, if it names one; otherwise the run reports to
+// production (config.DefaultServerURL).
+func useConfiguredServer() error {
+	dir, err := store.DefaultDataDir()
+	if err != nil {
+		return err
+	}
+	url, err := store.ServerURLOverride(dir)
+	if err != nil {
+		return err
+	}
+	if url != "" {
+		config.ServerURL = url
+	}
+	return nil
+}
+
+// runServerURL prints the server this install reports to: production, or the
+// one its config/server_url names.
 func runServerURL(args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: tokitoki server-url")
 		return 2
-	}
-	if err := config.Validate(); err != nil {
-		return fail(defaultLogger(), err)
 	}
 	fmt.Fprintln(os.Stdout, usageupload.BaseURL())
 	return 0
@@ -1086,7 +1104,7 @@ Commands:
   project --project-folder DIR  Show the project a folder's work is filed under
   upload enable|disable|status  Turn uploading on or off
   data-dir                      Show where this binary keeps its state
-  server-url                    Show which server this binary reports to
+  server-url                    Show which server this install reports to
   scan-dirs                     Show the agent data directories a sync reads
   service SUBCOMMAND            Manage sync service
     install                     Register service
@@ -1257,10 +1275,10 @@ Details:
   list follows the agents' own settings (CLAUDE_CONFIG_DIR, CODEX_HOME,
   COPILOT_HOME, XDG_CONFIG_HOME).
 
-  On Windows it also holds the homes of the WSL distributions running now
-  (\\wsl$\<distribution>\home\<user>\...), so agents used inside WSL
-  are counted too. A home whose distribution runs a signed-in Tokitoki of
-  its own is left to that one. Set TOKITOKI_WSL=off to scan no WSL home.
+  WSL distributions are not read. Setting TOKITOKI_WSL=on on Windows adds
+  the homes of the distributions running now
+  (\\wsl$\<distribution>\home\<user>\...); this is for development
+  and not yet supported.
 
   Front-ends watch these directories to sync soon after an agent writes.
 
@@ -1270,15 +1288,15 @@ Example:
 		case "server-url":
 			fmt.Fprint(os.Stderr, `server-url
 
-Show the server this binary reports to.
+Show the server this install reports to.
 
 Details:
-  The server is a build parameter, fixed when the binary is compiled, and
-  nothing in the environment changes it. A development build reports to the
-  local server it was built for; a release reports to https://tokitoki.dev.
-  Every front-end that launches this binary — the desktop app, the editor
-  plugins, a service unit — therefore reaches the same server, whether or
-  not it thought to pass one along.
+  The server is https://tokitoki.dev unless the data directory holds
+  config/server_url, a file with one URL in it; then it is that URL. A
+  development or test install writes the file to point at its own server.
+  Nothing in the environment changes it, so every front-end that launches
+  this binary — the desktop app, the editor plugins, a service unit —
+  reaches the same server, whether or not it thought to pass one along.
 
 Example:
   tokitoki server-url
@@ -1414,7 +1432,7 @@ COMMANDS
   project [OPTIONS]             Show the project a file or folder belongs to
   upload enable|disable|status  Turn uploading on or off
   data-dir                      Show where this binary keeps its state
-  server-url                    Show which server this binary reports to
+  server-url                    Show which server this install reports to
   heartbeat [OPTIONS]           Submit a heartbeat: an editor's file or the app in front
   update                        Install the latest version
   version                       Show version
@@ -1427,8 +1445,8 @@ OPTIONS
 ENVIRONMENT
   TOKITOKI_NO_TELEMETRY         Disable the anonymous install ping
 
-  The server URL and the data directory are build parameters, not
-  environment variables: see 'tokitoki server-url' and 'tokitoki data-dir'.
+  The server URL and the data directory are not environment variables:
+  see 'tokitoki server-url' and 'tokitoki data-dir'.
 
 For command-specific help, use: tokitoki help COMMAND
 

@@ -83,19 +83,24 @@ func StreamFiles(
 	emit func(path string, entries []usage.Entry, offset int64) error,
 	resume func(path string) int64,
 ) error {
+	var skipped usage.UnreadableFiles
 	for _, file := range files {
 		if filter != nil && !filter(file) {
 			continue
 		}
 		entries, offset, err := parse(file, resume(file))
 		if err != nil {
-			return err
+			// The file is passed over and its offset left where it was, so
+			// it is read from there once it can be. A failure to store is
+			// another matter: that stops the scan.
+			skipped.Add(file, err)
+			continue
 		}
 		if err := emit(file, entries, offset); err != nil {
 			return err
 		}
 	}
-	return nil
+	return skipped.Err()
 }
 
 // headScanBytes bounds how far HeadCWD reads. The record it looks for opens

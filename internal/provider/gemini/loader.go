@@ -17,6 +17,7 @@ import (
 )
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := make([]string, 0)
 	for _, root := range paths {
 		files = append(files, agentdata.CollectExt(root, ".json")...)
@@ -36,12 +37,13 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 			fileEntries, err = parseJSONFile(file, resolver)
 		}
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		entries = append(entries, fileEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 type tokens struct {
