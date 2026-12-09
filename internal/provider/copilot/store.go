@@ -3,6 +3,7 @@ package copilot
 import (
 	"database/sql"
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -29,87 +30,173 @@ type storeEvent struct {
 	model     string
 	timestamp time.Time
 	tokens    usage.TokenUsage
+	// effort is the reasoning level the call was made at, "" when the store
+	// does not say.
+	effort string
 }
 
-func loadStoreDatabase(path string) ([]storeEvent, map[string]storeSession, error) {
-	db, err := agentdb.OpenSQLite(path)
-	if err != nil {
-		// A missing or unreadable store is not an error: the CLI version in
-		// use may simply predate it.
-		return nil, nil, nil
-	}
-	defer db.Close()
+// usageTable is the store's one table of API calls. Its rows are written once,
+// when a call's usage arrives, under an id that only grows — which is what
+// lets a scan read just the rows past the last one it saw.
+const usageTable = "assistant_usage_events"
 
-	sessions := queryStoreSessions(db)
-	events := queryStoreEvents(db)
-	return events, sessions, nil
+// store is one open session-store.db and the rows of it that are new to this
+// scan.
+type store struct {
+	path string
+	db   *sql.DB
+	dbh  *agentdb.DB
+	// span is the new rows. It is empty when nothing was written since the
+	// previous scan.
+	span agentdb.Span
 }
 
-func queryStoreSessions(db *sql.DB) map[string]storeSession {
-	sessions := make(map[string]storeSession)
-	rows, err := db.Query(`SELECT id, COALESCE(cwd, '') FROM sessions`)
-	if err != nil {
-		return sessions
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, cwd string
-		if err := rows.Scan(&id, &cwd); err != nil {
+// everyRow is the span of a store read with no cursor.
+var everyRow = agentdb.Span{Through: math.MaxInt64}
+
+// openStores opens the usage databases and works out what is new in each.
+//
+// A store the filter says is untouched has nothing new. One that was written
+// to is asked for the rows past its cursor; without cursors, for all of them.
+// Either way it stays open: its older rows are still what tells a transcript's
+// usage record, or an OpenTelemetry span, that the call is already counted,
+// and those are looked up per session once it is known which sessions matter.
+//
+// A missing or unreadable store is not an error: the CLI version in use may
+// simply predate it.
+func openStores(paths []string, filter usage.FileFilter, cursors usage.RowCursors) []*store {
+	stores := make([]*store, 0, len(paths))
+	for _, path := range paths {
+		if !agentdb.ExistingSQLiteFile(path) {
 			continue
 		}
-		sessions[id] = storeSession{cwd: strings.TrimSpace(cwd)}
+		changed := agentdb.SQLiteChanged(path, filter)
+		db, err := agentdb.OpenSQLite(path)
+		if err != nil {
+			continue
+		}
+		opened := &store{path: path, db: db.DB, dbh: db}
+		stores = append(stores, opened)
+		if !changed {
+			continue
+		}
+		if cursors == nil {
+			opened.span = everyRow
+			continue
+		}
+		key := agentdb.CursorKey(path, usageTable)
+		previous, _ := cursors.Load(key)
+		span, next, err := agentdb.Appended(db.DB, usageTable, "id", previous)
+		if err != nil {
+			// No such table: a store from before the CLI recorded usage.
+			continue
+		}
+		opened.span = span
+		cursors.Save(key, next)
 	}
-	return sessions
+	return stores
 }
 
-func queryStoreEvents(db *sql.DB) []storeEvent {
-	rows, err := db.Query(`
-		SELECT
-			session_id,
-			COALESCE(turn_index, -1),
-			model,
-			COALESCE(input_tokens, 0),
-			COALESCE(output_tokens, 0),
-			COALESCE(cache_read_tokens, 0),
-			COALESCE(cache_write_tokens, 0),
-			COALESCE(reasoning_tokens, 0),
-			COALESCE(token_details_json, ''),
-			COALESCE(created_at, '')
-		FROM assistant_usage_events
-		ORDER BY id ASC`)
+func closeStores(stores []*store) {
+	for _, opened := range stores {
+		_ = opened.dbh.Close()
+	}
+}
+
+const storeEventColumns = `
+	session_id,
+	COALESCE(turn_index, -1),
+	model,
+	COALESCE(input_tokens, 0),
+	COALESCE(output_tokens, 0),
+	COALESCE(cache_read_tokens, 0),
+	COALESCE(cache_write_tokens, 0),
+	COALESCE(reasoning_tokens, 0),
+	COALESCE(token_details_json, ''),
+	COALESCE(created_at, '')`
+
+// effortColumn is the reasoning level of a row. The column arrived in a later
+// CLI release; a store from before it is read without one.
+const effortColumn = "reasoning_effort"
+
+// eventColumns is what a row is read as: the columns every store has, then
+// the level where this store records it.
+func (s *store) eventColumns() string {
+	if agentdb.HasColumn(s.db, usageTable, effortColumn) {
+		return storeEventColumns + `, COALESCE(` + effortColumn + `, '')`
+	}
+	return storeEventColumns + `, ''`
+}
+
+// freshSessions names the sessions the store gained rows for since the
+// previous scan.
+func (s *store) freshSessions() []string {
+	if s.span.Empty() {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT session_id FROM `+usageTable+` WHERE id > ? AND id <= ?`, s.span.After, s.span.Through)
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-
-	events := make([]storeEvent, 0)
+	sessions := make([]string, 0)
 	for rows.Next() {
-		var sessionID, model, details, createdAt string
-		var turnIndex, input, output, cacheRead, cacheWrite, reasoning int64
-		if err := rows.Scan(&sessionID, &turnIndex, &model, &input, &output, &cacheRead, &cacheWrite, &reasoning, &details, &createdAt); err != nil {
-			continue
+		var id string
+		if rows.Scan(&id) == nil {
+			sessions = append(sessions, strings.TrimSpace(id))
 		}
-		timestamp, ok := parseStoreTimestamp(createdAt)
-		if !ok {
-			continue
-		}
-		tokens := normalizeStoreTokens(input, output, cacheRead, cacheWrite, reasoning, details)
-		if !nonZeroTokens(tokens) {
-			continue
-		}
-		turnKey := ""
-		if turnIndex >= 0 {
-			turnKey = strconv.FormatInt(turnIndex, 10)
-		}
-		events = append(events, storeEvent{
-			sessionID: strings.TrimSpace(sessionID),
-			turnKey:   turnKey,
-			model:     strings.TrimSpace(model),
-			timestamp: timestamp,
-			tokens:    tokens,
-		})
 	}
+	return sessions
+}
+
+// eventsOf reads every row of the sessions in scope, old and new.
+func (s *store) eventsOf(scope agentdb.Scope) []storeEvent {
+	events := make([]storeEvent, 0)
+	_ = scope.Each(s.db, `SELECT`+s.eventColumns()+` FROM `+usageTable+` WHERE %s ORDER BY id ASC`, "session_id", func(rows *sql.Rows) {
+		if event, ok := scanStoreEvent(rows); ok {
+			events = append(events, event)
+		}
+	})
 	return events
+}
+
+// sessionsOf reads where the sessions in scope ran.
+func (s *store) sessionsOf(scope agentdb.Scope, sessions map[string]storeSession) {
+	_ = scope.Each(s.db, `SELECT id, COALESCE(cwd, '') FROM sessions WHERE %s`, "id", func(rows *sql.Rows) {
+		var id, cwd string
+		if err := rows.Scan(&id, &cwd); err != nil {
+			return
+		}
+		sessions[id] = storeSession{cwd: strings.TrimSpace(cwd)}
+	})
+}
+
+func scanStoreEvent(rows *sql.Rows) (storeEvent, bool) {
+	var sessionID, model, details, createdAt, effort string
+	var turnIndex, input, output, cacheRead, cacheWrite, reasoning int64
+	if err := rows.Scan(&sessionID, &turnIndex, &model, &input, &output, &cacheRead, &cacheWrite, &reasoning, &details, &createdAt, &effort); err != nil {
+		return storeEvent{}, false
+	}
+	timestamp, ok := parseStoreTimestamp(createdAt)
+	if !ok {
+		return storeEvent{}, false
+	}
+	tokens := normalizeStoreTokens(input, output, cacheRead, cacheWrite, reasoning, details)
+	if !nonZeroTokens(tokens) {
+		return storeEvent{}, false
+	}
+	turnKey := ""
+	if turnIndex >= 0 {
+		turnKey = strconv.FormatInt(turnIndex, 10)
+	}
+	return storeEvent{
+		sessionID: strings.TrimSpace(sessionID),
+		turnKey:   turnKey,
+		model:     strings.TrimSpace(model),
+		timestamp: timestamp,
+		tokens:    tokens,
+		effort:    usage.NormalizeEffort(effort),
+	}, true
 }
 
 // normalizeStoreTokens splits the raw counters into disjoint buckets. The

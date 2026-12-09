@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/applog"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/logship"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/project"
@@ -31,7 +31,6 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagestats"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 const (
@@ -69,6 +68,10 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stdout, version)
 		return 0
 	}
+	if err := useConfiguredServer(); err != nil {
+		fmt.Fprintln(os.Stderr, "tokitoki:", err)
+		return 1
+	}
 
 	// Everything past this point does work worth a record. The start and
 	// finish lines bracket it: a start with no finish under the same pid is a
@@ -82,14 +85,32 @@ func run(args []string) int {
 	if crashed {
 		forwardLog(true)
 	}
+	bracketed := logsRun(command)
 	started := time.Now()
-	runLogger.Info("run started")
+	if bracketed {
+		runLogger.Info("run started")
+	}
 	code := dispatch(args)
-	runLogger.Info("run finished", "exit_code", code, "duration_ms", time.Since(started).Milliseconds())
+	if bracketed || code != 0 {
+		runLogger.Info("run finished", "exit_code", code, "duration_ms", time.Since(started).Milliseconds())
+	}
 	if forwardsLog(command) {
 		forwardLog(false)
 	}
 	return code
+}
+
+// logsRun picks the commands whose runs are bracketed in the log. The ones
+// left out read a local file and print it: they cannot hang on a network or
+// be killed mid-work, front-ends call them far more often than anything
+// else, and their two lines apiece were most of the log. One that fails
+// still logs its finish, and whatever went wrong inside it.
+func logsRun(command string) bool {
+	switch command {
+	case "get", "project", "data-dir", "server-url", "scan-dirs":
+		return false
+	}
+	return true
 }
 
 // forwardsLog picks the commands that carry the log's errors to the server
@@ -172,6 +193,9 @@ func dispatch(args []string) int {
 	if len(args) > 0 && args[0] == "server-url" {
 		return runServerURL(args[1:])
 	}
+	if len(args) > 0 && args[0] == "scan-dirs" {
+		return runScanDirs(args[1:])
+	}
 	if len(args) > 0 && args[0] == "__service-run" {
 		return runServiceWorker(args[1:])
 	}
@@ -195,7 +219,7 @@ func runSyncCommand(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	syncCtx, cancel := context.WithTimeout(ctx, agentlib.DefaultUploadTimeout)
+	syncCtx, cancel := context.WithTimeout(ctx, client.DefaultUploadTimeout)
 	syncErr := runSync(syncCtx, runFlags.providerDirs, os.Stdout)
 	cancel()
 
@@ -215,20 +239,15 @@ func runSyncCommand(args []string) int {
 }
 
 // maybeCheckUpdate self-updates at most once per updateInterval across
-// runs. The stamp file's mtime is the whole record — written before the
-// attempt so network failures are throttled the same as successes.
+// runs. The check is claimed before the attempt, so network failures are
+// throttled the same as successes.
 func maybeCheckUpdate(logger *slog.Logger) {
-	dir, err := store.InitializeDataDir()
+	due, err := updateCheckDue()
 	if err != nil {
 		logger.Warn("tokitoki update check skipped", "error", err)
 		return
 	}
-	stamp := filepath.Join(dir, "last-update-check")
-	if info, err := os.Stat(stamp); err == nil && time.Since(info.ModTime()) < updateInterval {
-		return
-	}
-	if err := os.WriteFile(stamp, nil, 0o600); err != nil {
-		logger.Warn("tokitoki update check skipped", "error", err)
+	if !due {
 		return
 	}
 
@@ -242,6 +261,9 @@ func maybeCheckUpdate(logger *slog.Logger) {
 func runHeartbeat(args []string) int {
 	flags := flag.NewFlagSet("tokitoki heartbeat", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
+	sourceType := flags.String("source-type", "ide", "ide (an editor on a file) or app (the app in front)")
+	provider := flags.String("provider", "", "what produced it: an editor's id, or an app's bundle id")
+	clientName := flags.String("client", "", "its name as a person sees it")
 	entity := flags.String("entity", "", "absolute path of the active file")
 	timestamp := flags.Float64("time", 0, "heartbeat time as Unix seconds")
 	// Deprecated: --project exists only for editor plugins released before
@@ -251,9 +273,9 @@ func runHeartbeat(args []string) int {
 	projectFolder := flags.String("project-folder", "", "absolute project root")
 	language := flags.String("language", "", "file language")
 	branch := flags.String("branch", "", "branch, used only when the checkout's own cannot be read")
-	editor := flags.String("editor", "eclipse", "editor identifier")
+	editor := flags.String("editor", "", "editor identifier")
 	plugin := flags.String("plugin", "", "editor and plugin version")
-	category := flags.String("category", "coding", "activity category")
+	category := flags.String("category", "", "an editor's activity (default coding), or an app's declared category")
 	write := flags.Bool("write", false, "mark this heartbeat as a file write")
 	lineNumber := flags.Int("lineno", 0, "one-based cursor line")
 	cursorPosition := flags.Int("cursorpos", 0, "one-based cursor column")
@@ -267,12 +289,28 @@ func runHeartbeat(args []string) int {
 		fmt.Fprintln(os.Stderr, "tokitoki heartbeat does not accept positional arguments")
 		return 2
 	}
-	if strings.TrimSpace(*entity) == "" {
-		fmt.Fprintln(os.Stderr, "tokitoki heartbeat requires --entity")
-		return 2
-	}
-	if strings.TrimSpace(*editor) == "" {
-		fmt.Fprintln(os.Stderr, "tokitoki heartbeat requires --editor")
+	// --editor names an editor, and only an editor heartbeat has one. It has
+	// no default: every editor plugin has always passed it, and a default
+	// would only file a forgetful caller's time under the wrong editor.
+	editorName := ""
+	switch *sourceType {
+	case "ide":
+		if strings.TrimSpace(*entity) == "" {
+			fmt.Fprintln(os.Stderr, "tokitoki heartbeat requires --entity")
+			return 2
+		}
+		if strings.TrimSpace(*provider) == "" && strings.TrimSpace(*editor) == "" {
+			fmt.Fprintln(os.Stderr, "tokitoki heartbeat requires --editor")
+			return 2
+		}
+		editorName = *editor
+	case "app":
+		if strings.TrimSpace(*provider) == "" {
+			fmt.Fprintln(os.Stderr, "tokitoki heartbeat --source-type app requires --provider")
+			return 2
+		}
+	default:
+		fmt.Fprintln(os.Stderr, "tokitoki heartbeat --source-type must be ide or app")
 		return 2
 	}
 
@@ -281,27 +319,23 @@ func runHeartbeat(args []string) int {
 	// makes. Deferred so it counts the install whether or not the send fails.
 	defer telemetry.MaybePing(defaultLogger(), usageupload.BaseURL())
 
-	heartbeatTime := time.Now().UTC()
-	if *timestamp != 0 {
-		seconds := int64(*timestamp)
-		nanoseconds := int64((*timestamp - float64(seconds)) * float64(time.Second))
-		heartbeatTime = time.Unix(seconds, nanoseconds).UTC()
-	}
-
-	client, err := agentlib.New(agentlib.Options{Logger: defaultLogger()})
+	c, err := client.New(client.Options{Logger: defaultLogger()})
 	if err != nil {
 		return fail(defaultLogger(), err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), agentlib.DefaultUploadTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), client.DefaultUploadTimeout)
 	defer cancel()
-	err = client.SendHeartbeat(ctx, agentlib.Heartbeat{
+	err = c.SendHeartbeat(ctx, client.Heartbeat{
+		SourceType:     *sourceType,
+		Provider:       *provider,
+		Client:         *clientName,
 		Entity:         *entity,
-		Timestamp:      heartbeatTime,
+		Timestamp:      heartbeatTime(*timestamp),
 		Project:        *project,
 		ProjectPath:    *projectFolder,
 		Language:       *language,
 		Branch:         *branch,
-		Editor:         *editor,
+		Editor:         editorName,
 		Plugin:         *plugin,
 		Category:       *category,
 		IsWrite:        *write,
@@ -320,10 +354,21 @@ func runHeartbeat(args []string) int {
 	return 0
 }
 
+// heartbeatTime is a --time flag's instant: Unix seconds with a fraction, or
+// now when the flag was left at zero.
+func heartbeatTime(unixSeconds float64) time.Time {
+	if unixSeconds == 0 {
+		return time.Now().UTC()
+	}
+	seconds := int64(unixSeconds)
+	nanoseconds := int64((unixSeconds - float64(seconds)) * float64(time.Second))
+	return time.Unix(seconds, nanoseconds).UTC()
+}
+
 func parseRunFlags(args []string) (workerFlags, bool) {
 	flags := flag.NewFlagSet("tokitoki", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	checkUpdate := flags.Bool("check-update", false, "self-update after the sync, at most once per 12h")
 	if err := flags.Parse(args); err != nil {
@@ -345,8 +390,8 @@ func parseRunFlags(args []string) (workerFlags, bool) {
 	}, true
 }
 
-func runSync(ctx context.Context, providerDirs map[agentlib.Provider][]string, out io.Writer) error {
-	client, err := agentlib.New(agentlib.Options{Logger: defaultLogger()})
+func runSync(ctx context.Context, providerDirs map[client.Provider][]string, out io.Writer) error {
+	c, err := client.New(client.Options{Logger: defaultLogger()})
 	if err != nil {
 		return err
 	}
@@ -354,13 +399,13 @@ func runSync(ctx context.Context, providerDirs map[agentlib.Provider][]string, o
 	// queued, which is exactly what a sync without an API key does. Calling
 	// Scan rather than Sync is the whole difference: the queue keeps filling,
 	// so enabling uploads later sends everything collected in between.
-	if store.UploadDisabled(client.DataDir()) {
-		if err := client.Scan(agentlib.SyncOptions{ProviderDirs: providerDirs}); err != nil {
+	if store.UploadDisabled(c.DataDir()) {
+		if err := c.Scan(client.SyncOptions{ProviderDirs: providerDirs}); err != nil {
 			return err
 		}
 		return writeJSON(out, map[string]bool{"ok": true})
 	}
-	if err := client.Sync(ctx, agentlib.SyncOptions{ProviderDirs: providerDirs}); err != nil {
+	if err := c.Sync(ctx, client.SyncOptions{ProviderDirs: providerDirs}); err != nil {
 		return err
 	}
 	return writeJSON(out, map[string]bool{"ok": true})
@@ -373,13 +418,13 @@ func runSet(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
 	switch args[0] {
 	case "key":
-		if err := client.SetAPIKey(args[1]); err != nil {
+		if err := c.SetAPIKey(args[1]); err != nil {
 			return fail(logger, err)
 		}
 		// Unthrottled: has_api_key flipping to true is the funnel transition
@@ -387,7 +432,7 @@ func runSet(args []string) int {
 		// today.
 		telemetry.Ping(logger, usageupload.BaseURL())
 	case "hostname":
-		if err := client.SetHostname(args[1]); err != nil {
+		if err := c.SetHostname(args[1]); err != nil {
 			return fail(logger, err)
 		}
 	}
@@ -404,7 +449,7 @@ func runGet(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -412,21 +457,34 @@ func runGet(args []string) int {
 	var value string
 	switch args[0] {
 	case "key":
-		value, err = client.GetAPIKey()
+		value, err = c.GetAPIKey()
 	case "hostname":
-		value, err = client.Hostname()
+		value, err = c.Hostname()
 	case "dashboard-url":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		value, err = client.DashboardURL(ctx)
+		value, err = c.DashboardURL(ctx)
 	}
 	if err != nil {
 		return fail(logger, err)
 	}
 	fmt.Fprintln(os.Stdout, value)
 	return 0
+}
+
+func updateCheckDue() (bool, error) {
+	dir, err := store.InitializeDataDir()
+	if err != nil {
+		return false, err
+	}
+	usageDB, err := usagedb.Open(store.UsageDBPath(dir))
+	if err != nil {
+		return false, err
+	}
+	defer usageDB.Close()
+	return usageDB.Due("update-check", updateInterval)
 }
 
 func runVerify(args []string) int {
@@ -436,7 +494,7 @@ func runVerify(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -452,9 +510,9 @@ func runVerify(args []string) int {
 	// front-ends can verify a candidate before saving it.
 	var valid bool
 	if len(args) == 2 {
-		valid, err = client.VerifyAPIKeyValue(ctx, args[1])
+		valid, err = c.VerifyAPIKeyValue(ctx, args[1])
 	} else {
-		valid, err = client.VerifyAPIKey(ctx)
+		valid, err = c.VerifyAPIKey(ctx)
 	}
 	if err != nil {
 		return fail(logger, err)
@@ -481,7 +539,7 @@ func runToday(args []string) int {
 	}
 
 	logger := defaultLogger()
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -491,7 +549,7 @@ func runToday(args []string) int {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	report, err := client.Today(ctx, strings.TrimSpace(*project))
+	report, err := c.Today(ctx, strings.TrimSpace(*project))
 	if err != nil {
 		return fail(logger, err)
 	}
@@ -542,6 +600,10 @@ func runProject(args []string) int {
 // runStats aggregates the local event database into a JSON report. It never
 // touches the network and needs no API key: this is what front-ends render so
 // a fresh install has something to show before any configuration.
+// statsMaxDays is the longest window `stats` reports: what the local
+// database keeps.
+const statsMaxDays = int(usagedb.Retention / (24 * time.Hour))
+
 func runStats(args []string) int {
 	flags := flag.NewFlagSet("tokitoki stats", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -554,9 +616,16 @@ func runStats(args []string) int {
 		fmt.Fprintln(os.Stderr, "tokitoki stats does not accept positional arguments")
 		return 2
 	}
-	if *days < 1 || *days > 366 {
-		fmt.Fprintln(os.Stderr, "tokitoki stats --days must be between 1 and 366")
+	if *days < 1 {
+		fmt.Fprintln(os.Stderr, "tokitoki stats --days must be at least 1")
 		return 2
+	}
+	// Events older than the retention period are gone, so a longer window
+	// would be answered with a quiet undercount. A shorter report that says
+	// how many days it covers is the honest answer — and unlike an error, one
+	// a front-end asking for more can still draw.
+	if *days > statsMaxDays {
+		*days = statsMaxDays
 	}
 
 	logger := defaultLogger()
@@ -608,16 +677,45 @@ func runDataDir(args []string) int {
 	return 0
 }
 
-// runServerURL prints the server this binary reports to. Like the data
-// directory it is fixed at build time and read from nowhere else, so the only
-// way to know where a given binary sends events is to ask it.
+// runScanDirs prints the directories a sync reads, one per line: those of
+// this machine and of the WSL distributions running now, existing ones only.
+// A front-end watches them to sync soon after an agent writes, instead of
+// keeping a list of its own that would fall behind this binary's.
+func runScanDirs(args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(os.Stderr, "usage: tokitoki scan-dirs")
+		return 2
+	}
+	for _, dir := range client.ScanDirs() {
+		fmt.Fprintln(os.Stdout, dir)
+	}
+	return 0
+}
+
+// useConfiguredServer points this run at the server the data directory's
+// config/server_url names, if it names one; otherwise the run reports to
+// production (config.DefaultServerURL).
+func useConfiguredServer() error {
+	dir, err := store.DefaultDataDir()
+	if err != nil {
+		return err
+	}
+	url, err := store.ServerURLOverride(dir)
+	if err != nil {
+		return err
+	}
+	if url != "" {
+		config.ServerURL = url
+	}
+	return nil
+}
+
+// runServerURL prints the server this install reports to: production, or the
+// one its config/server_url names.
 func runServerURL(args []string) int {
 	if len(args) != 0 {
 		fmt.Fprintln(os.Stderr, "usage: tokitoki server-url")
 		return 2
-	}
-	if err := config.Validate(); err != nil {
-		return fail(defaultLogger(), err)
 	}
 	fmt.Fprintln(os.Stdout, usageupload.BaseURL())
 	return 0
@@ -685,7 +783,7 @@ func runUpdate(args []string) int {
 }
 
 type workerFlags struct {
-	providerDirs map[agentlib.Provider][]string
+	providerDirs map[client.Provider][]string
 	// explicitDirs records whether providerDirs came from --provider-dir
 	// rather than the built-in defaults. Installed units only bake explicit
 	// dirs into ExecStart: defaults must resolve from the service user's
@@ -721,7 +819,7 @@ func runServiceWorker(args []string) int {
 func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 	logger := defaultLogger()
 
-	client, err := agentlib.New(agentlib.Options{Logger: logger})
+	c, err := client.New(client.Options{Logger: logger})
 	if err != nil {
 		logger.Error("tokitoki worker failed to start", "error", err)
 		return 1
@@ -740,7 +838,7 @@ func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 	go func() {
 		defer wg.Done()
 		runIntervalLoop(workerCtx, flags.interval, func(context.Context) {
-			if err := client.Scan(agentlib.SyncOptions{ProviderDirs: flags.providerDirs}); err != nil {
+			if err := c.Scan(client.SyncOptions{ProviderDirs: flags.providerDirs}); err != nil {
 				logFailure(logger, "tokitoki scan failed", err)
 			}
 			telemetry.MaybePing(logger, usageupload.BaseURL())
@@ -752,10 +850,10 @@ func runWorkerLoop(ctx context.Context, flags workerFlags) int {
 		runIntervalLoop(workerCtx, flags.uploadInterval, func(runCtx context.Context) {
 			// Checked every tick, not once at start: flipping the switch
 			// takes effect on a running service without restarting it.
-			if store.UploadDisabled(client.DataDir()) {
+			if store.UploadDisabled(c.DataDir()) {
 				return
 			}
-			if err := client.Upload(runCtx); err != nil {
+			if err := c.Upload(runCtx); err != nil {
 				logFailure(logger, "tokitoki upload failed", err)
 			}
 			// The service is one long run with no finish to hang this on, so
@@ -784,7 +882,7 @@ func runIntervalLoop(ctx context.Context, interval time.Duration, work func(cont
 	defer ticker.Stop()
 
 	for {
-		runCtx, cancel := context.WithTimeout(ctx, agentlib.DefaultUploadTimeout)
+		runCtx, cancel := context.WithTimeout(ctx, client.DefaultUploadTimeout)
 		work(runCtx)
 		cancel()
 
@@ -845,7 +943,7 @@ func runService(args []string) int {
 func parseWorkerFlags(name string, args []string) (workerFlags, bool) {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	interval := flags.Duration("interval", defaultSyncInterval, "scan interval")
 	uploadInterval := flags.Duration("upload-interval", defaultUploadInterval, "queue drain interval")
@@ -875,7 +973,7 @@ func parseWorkerFlags(name string, args []string) (workerFlags, bool) {
 func parseServiceFlags(args []string) (workerFlags, bool, bool) {
 	flags := flag.NewFlagSet("tokitoki service", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
-	providerDirs := newProviderDirFlags(agentlib.DefaultProviderDirs())
+	providerDirs := newProviderDirFlags(client.DefaultProviderDirs())
 	flags.Var(providerDirs, "provider-dir", "provider data directory to scan (provider=dir; repeatable)")
 	interval := flags.Duration("interval", defaultSyncInterval, "sync interval")
 	system := flags.Bool("system", false, "install as a system service instead of a user service")
@@ -904,11 +1002,11 @@ func parseServiceFlags(args []string) (workerFlags, bool, bool) {
 }
 
 type providerDirFlags struct {
-	dirs map[agentlib.Provider][]string
+	dirs map[client.Provider][]string
 	set  bool
 }
 
-func newProviderDirFlags(defaults map[agentlib.Provider][]string) *providerDirFlags {
+func newProviderDirFlags(defaults map[client.Provider][]string) *providerDirFlags {
 	return &providerDirFlags{dirs: copyProviderDirs(defaults)}
 }
 
@@ -927,14 +1025,14 @@ func (f *providerDirFlags) Set(value string) error {
 		return fmt.Errorf("provider directory must use provider=dir")
 	}
 	if !f.set {
-		f.dirs = make(map[agentlib.Provider][]string)
+		f.dirs = make(map[client.Provider][]string)
 		f.set = true
 	}
-	f.dirs[agentlib.Provider(provider)] = append(f.dirs[agentlib.Provider(provider)], dir)
+	f.dirs[client.Provider(provider)] = append(f.dirs[client.Provider(provider)], dir)
 	return nil
 }
 
-func (f *providerDirFlags) ProviderDirs() map[agentlib.Provider][]string {
+func (f *providerDirFlags) ProviderDirs() map[client.Provider][]string {
 	if f == nil {
 		return nil
 	}
@@ -955,9 +1053,9 @@ func serviceArguments(flags workerFlags) []string {
 	return append(args, "--interval", flags.interval.String())
 }
 
-func providerDirArgs(providerDirs map[agentlib.Provider][]string) []string {
+func providerDirArgs(providerDirs map[client.Provider][]string) []string {
 	values := make([]string, 0)
-	providers := make([]agentlib.Provider, 0, len(providerDirs))
+	providers := make([]client.Provider, 0, len(providerDirs))
 	for provider := range providerDirs {
 		providers = append(providers, provider)
 	}
@@ -976,8 +1074,8 @@ func providerDirArgs(providerDirs map[agentlib.Provider][]string) []string {
 	return values
 }
 
-func copyProviderDirs(providerDirs map[agentlib.Provider][]string) map[agentlib.Provider][]string {
-	copied := make(map[agentlib.Provider][]string, len(providerDirs))
+func copyProviderDirs(providerDirs map[client.Provider][]string) map[client.Provider][]string {
+	copied := make(map[client.Provider][]string, len(providerDirs))
 	for provider, dirs := range providerDirs {
 		for _, dir := range dirs {
 			if dir != "" {
@@ -1006,13 +1104,14 @@ Commands:
   project --project-folder DIR  Show the project a folder's work is filed under
   upload enable|disable|status  Turn uploading on or off
   data-dir                      Show where this binary keeps its state
-  server-url                    Show which server this binary reports to
+  server-url                    Show which server this install reports to
+  scan-dirs                     Show the agent data directories a sync reads
   service SUBCOMMAND            Manage sync service
     install                     Register service
     uninstall                   Unregister service
     start|stop|restart|status   Control service
   update                        Check and install new version
-  heartbeat                     Submit heartbeat event
+  heartbeat                     Submit heartbeat event (editor or app)
   version, -v, --version        Show version
   help, -h, --help              Show this message
 
@@ -1072,14 +1171,14 @@ Details:
 		case "heartbeat":
 			fmt.Fprint(os.Stderr, `heartbeat [OPTIONS]
 
-Submit a heartbeat event (project activity marker).
+Submit a heartbeat: an editor working on a file (the default), or the app
+in front (--source-type app).
 
-Required:
-  --entity FILE                 File being edited
-  --editor NAME                 Editor name (e.g., vscode, vim)
-
-Optional:
-  --time SECONDS                Unix time of the activity (default: now)
+Editor heartbeat:
+  --entity FILE                 File being edited (required)
+  --editor NAME                 Editor name, e.g. vscode, vim (required
+                                unless --provider is given); sets both
+                                --provider and --client
   --project-folder DIR          The editor's root folder
   --project NAME                Deprecated, for older editor plugins only:
                                 name the project; only a .tokitoki file
@@ -1094,10 +1193,32 @@ Optional:
   --lines-in-file N             Length of the file
   --lines-added N               Lines the user typed since the last heartbeat
   --lines-removed N             Lines the user deleted since the last heartbeat
-  --plugin STRING               Editor and plugin versions
+
+App heartbeat (--source-type app):
+  --provider ID                 The app's id from the OS, e.g. a macOS bundle
+                                id (required)
+  --client NAME                 The app's name as a person sees it
+  --category TYPE               The category the app declares for itself
+                                (LSApplicationCategoryType)
+  --plugin STRING               "App/VERSION reporter/VERSION", e.g.
+                                "Slack/4.41.105 tokitoki-macos/0.1.9"; the
+                                app's version is read from it, as an
+                                editor's is from an editor plugin's
+  The editor options above do not apply: an app heartbeat has no file.
+  App heartbeats are queued and set off an upload at most every 5 minutes;
+  a sync or an editor heartbeat in between takes them along.
+
+Both:
+  --source-type TYPE            ide (default) or app
+  --provider ID, --client NAME  What produced it and its name; for an editor
+                                they override what --editor sets
+  --time SECONDS                Unix time of the activity (default: now)
+  --plugin STRING               What it came from and its version, then the
+                                reporting plugin and its: "Visual Studio
+                                Code/1.105.0 tokitoki-vscode/0.4.2"
 
 Project:
-  First match wins:
+  Editor heartbeats only. First match wins:
     1. a .tokitoki file above the entity, then above --project-folder
     2. --project (deprecated, older editor plugins only)
     3. the repository holding the entity, then --project-folder
@@ -1106,12 +1227,25 @@ Project:
   The project is decided the way it is for AI agents working in the same
   folder. 'tokitoki project' prints the answer without recording anything.
 
-Example:
+Time:
+  The server credits each heartbeat with the time until the next one: up to
+  15 minutes for an editor, whose events can pause while someone reads; at
+  most 90 seconds for an app, whose client sends one every minute while
+  someone is at the computer. App time is kept apart from coding time:
+  'tokitoki stats' and every coding figure on the dashboard leave app
+  heartbeats out.
+
+Examples:
   tokitoki heartbeat \
     --entity /repo/main.go \
     --project-folder /repo \
     --editor vscode \
     --language go
+
+  tokitoki heartbeat --source-type app \
+    --provider com.tinyspeck.slackmacgap \
+    --client Slack \
+    --category public.app-category.business
 `)
 		case "data-dir":
 			fmt.Fprint(os.Stderr, `data-dir
@@ -1130,18 +1264,39 @@ Details:
 Example:
   tokitoki data-dir
 `)
+		case "scan-dirs":
+			fmt.Fprint(os.Stderr, `scan-dirs
+
+Show the agent data directories a sync reads, one per line.
+
+Details:
+  Every agent this binary knows keeps its data in a directory of its own;
+  sync reads each one that exists, so there is nothing to configure. The
+  list follows the agents' own settings (CLAUDE_CONFIG_DIR, CODEX_HOME,
+  COPILOT_HOME, XDG_CONFIG_HOME).
+
+  WSL distributions are not read. Setting TOKITOKI_WSL=on on Windows adds
+  the homes of the distributions running now
+  (\\wsl$\<distribution>\home\<user>\...); this is for development
+  and not yet supported.
+
+  Front-ends watch these directories to sync soon after an agent writes.
+
+Example:
+  tokitoki scan-dirs
+`)
 		case "server-url":
 			fmt.Fprint(os.Stderr, `server-url
 
-Show the server this binary reports to.
+Show the server this install reports to.
 
 Details:
-  The server is a build parameter, fixed when the binary is compiled, and
-  nothing in the environment changes it. A development build reports to the
-  local server it was built for; a release reports to https://tokitoki.dev.
-  Every front-end that launches this binary — the desktop app, the editor
-  plugins, a service unit — therefore reaches the same server, whether or
-  not it thought to pass one along.
+  The server is https://tokitoki.dev unless the data directory holds
+  config/server_url, a file with one URL in it; then it is that URL. A
+  development or test install writes the file to point at its own server.
+  Nothing in the environment changes it, so every front-end that launches
+  this binary — the desktop app, the editor plugins, a service unit —
+  reaches the same server, whether or not it thought to pass one along.
 
 Example:
   tokitoki server-url
@@ -1272,13 +1427,13 @@ COMMANDS
   set hostname <NAME>           Name this machine on the dashboard
   get key|hostname|dashboard-url  Retrieve settings
   verify key [<KEY>]            Test API key
-  stats [--days N]              Report local usage stats as JSON (default 30 days)
+  stats [--days N]              Report local usage stats as JSON (default 30 days, at most 90)
   today [--project NAME]        Today's active time and tokens, from the server
   project [OPTIONS]             Show the project a file or folder belongs to
   upload enable|disable|status  Turn uploading on or off
   data-dir                      Show where this binary keeps its state
-  server-url                    Show which server this binary reports to
-  heartbeat [OPTIONS]           Submit a heartbeat event
+  server-url                    Show which server this install reports to
+  heartbeat [OPTIONS]           Submit a heartbeat: an editor's file or the app in front
   update                        Install the latest version
   version                       Show version
 
@@ -1290,8 +1445,8 @@ OPTIONS
 ENVIRONMENT
   TOKITOKI_NO_TELEMETRY         Disable the anonymous install ping
 
-  The server URL and the data directory are build parameters, not
-  environment variables: see 'tokitoki server-url' and 'tokitoki data-dir'.
+  The server URL and the data directory are not environment variables:
+  see 'tokitoki server-url' and 'tokitoki data-dir'.
 
 For command-specific help, use: tokitoki help COMMAND
 
@@ -1362,7 +1517,7 @@ func failureLevel(err error) slog.Level {
 	var status *usageupload.StatusError
 	var transport *url.Error
 	switch {
-	case errors.Is(err, agentlib.ErrMissingAPIKey),
+	case errors.Is(err, client.ErrMissingAPIKey),
 		errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.As(err, &status),
@@ -1374,7 +1529,7 @@ func failureLevel(err error) slog.Level {
 
 func fail(logger *slog.Logger, err error) int {
 	logFailure(logger, "tokitoki failed", err)
-	if errors.Is(err, agentlib.ErrMissingAPIKey) {
+	if errors.Is(err, client.ErrMissingAPIKey) {
 		return exitNoAPIKey
 	}
 	return 1

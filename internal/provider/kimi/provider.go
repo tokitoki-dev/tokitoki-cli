@@ -29,10 +29,10 @@ func (p Provider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider
 // Entries loads normalized Kimi usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
 	entries, err := loadEntries(p.Paths(), p.Filter())
-	if err != nil {
+	if usage.Fatal(err) {
 		return nil, err
 	}
-	return usageprovider.SortEntriesByTimestampDesc(entries), nil
+	return usageprovider.SortEntriesByTimestampDesc(entries), err
 }
 
 // StreamEntries parses each wire file from where the previous scan stopped.

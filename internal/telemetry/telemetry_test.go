@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 )
 
@@ -19,7 +20,7 @@ func testLogger() *slog.Logger {
 }
 
 // A fresh install pings immediately; a second run inside the interval is
-// throttled by the stamp file; `set key` bypasses the throttle.
+// throttled; `set key` bypasses the throttle.
 func TestPingThrottleAndPayload(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())
@@ -27,8 +28,10 @@ func TestPingThrottleAndPayload(t *testing.T) {
 
 	var calls atomic.Int64
 	var got payload
+	var agent string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		agent = r.Header.Get("User-Agent")
 		if r.URL.Path != "/api/telemetry/ping" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
@@ -43,8 +46,12 @@ func TestPingThrottleAndPayload(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("fresh install: want 1 ping, got %d", calls.Load())
 	}
-	if got.Platform == "" || got.Arch == "" || got.AppVersion == "" {
-		t.Fatalf("payload missing fields: %+v", got)
+	// The build is named by the header alone.
+	if agent != buildinfo.UserAgent() {
+		t.Fatalf("User-Agent = %q, want %q", agent, buildinfo.UserAgent())
+	}
+	if got.MachineID == "" {
+		t.Fatalf("payload does not identify the install: %+v", got)
 	}
 	if got.HasAPIKey {
 		t.Fatalf("no key configured, has_api_key must be false")

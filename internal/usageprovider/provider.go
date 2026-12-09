@@ -30,8 +30,9 @@ type Provider interface {
 // the WithPaths/WithFileFilter plumbing exist in one place instead of once per
 // provider.
 type Base struct {
-	paths  []string
-	filter usage.FileFilter
+	paths   []string
+	filter  usage.FileFilter
+	cursors usage.RowCursors
 }
 
 // NewBase returns a Base scanning the given data roots.
@@ -57,6 +58,16 @@ func (b Base) WithFilterSet(filter usage.FileFilter) Base {
 	return b
 }
 
+// Cursors returns the table cursors, or nil when every row must be read.
+func (b Base) Cursors() usage.RowCursors { return b.cursors }
+
+// WithCursorsSet returns a copy that reads database tables from where
+// cursors says the previous scan stopped.
+func (b Base) WithCursorsSet(cursors usage.RowCursors) Base {
+	b.cursors = cursors
+	return b
+}
+
 // StreamFiles walks files in order, parsing each from where the previous scan
 // stopped and handing its entries to emit before moving to the next.
 //
@@ -72,19 +83,24 @@ func StreamFiles(
 	emit func(path string, entries []usage.Entry, offset int64) error,
 	resume func(path string) int64,
 ) error {
+	var skipped usage.UnreadableFiles
 	for _, file := range files {
 		if filter != nil && !filter(file) {
 			continue
 		}
 		entries, offset, err := parse(file, resume(file))
 		if err != nil {
-			return err
+			// The file is passed over and its offset left where it was, so
+			// it is read from there once it can be. A failure to store is
+			// another matter: that stops the scan.
+			skipped.Add(file, err)
+			continue
 		}
 		if err := emit(file, entries, offset); err != nil {
 			return err
 		}
 	}
-	return nil
+	return skipped.Err()
 }
 
 // headScanBytes bounds how far HeadCWD reads. The record it looks for opens

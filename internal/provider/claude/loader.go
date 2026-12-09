@@ -24,9 +24,17 @@ import (
 var ErrNoDataDirs = errors.New("no valid Claude data directories found")
 
 type UsageEntry struct {
-	SessionID         *string      `json:"sessionId"`
-	Timestamp         string       `json:"timestamp"`
-	Version           *string      `json:"version"`
+	SessionID *string `json:"sessionId"`
+	// RequestSessionID is the session that made the request, written on a
+	// line another session's file holds a copy of (a fork, a resume into a
+	// new file). Absent on a line the file's own session produced.
+	RequestSessionID *string `json:"requestSessionId"`
+	Timestamp        string  `json:"timestamp"`
+	Version          *string `json:"version"`
+	// Effort is the reasoning level the response was asked for; PerTurnEffort
+	// is the same level under the name some builds write instead.
+	Effort            *string      `json:"effort"`
+	PerTurnEffort     *string      `json:"perTurnEffort"`
 	Entrypoint        *string      `json:"entrypoint"`
 	CWD               *string      `json:"cwd"`
 	Message           UsageMessage `json:"message"`
@@ -169,32 +177,45 @@ func ConvertEntries(entries []LoadedEntry) []usage.Entry {
 		if entry.ToolUseID != "" {
 			raw = map[string]any{"tool_use_id": entry.ToolUseID}
 		}
+		// Every transcript line names the Claude Code build that wrote it.
+		version := ""
+		if entry.Data.Version != nil {
+			version = strings.TrimSpace(*entry.Data.Version)
+		}
+		// The level stands on the line of the response it was asked for, and
+		// only a call carries it.
+		effort := ""
+		if entry.Kind == usage.EventKindAPICall {
+			effort = lineEffort(entry.Data)
+		}
 		converted = append(converted, usage.Entry{
-			Provider:     usage.ProviderClaude,
-			ID:           entry.ID,
-			EventKind:    entry.Kind,
-			SourceFile:   entry.SourceFile,
-			SourceLine:   entry.SourceLine,
-			SourceStart:  entry.SourceStart,
-			SourceEnd:    entry.SourceEnd,
-			Timestamp:    entry.Timestamp,
-			Date:         entry.Date,
-			Project:      entry.Project,
-			ProjectPath:  entry.ProjectPath,
-			SessionID:    entry.SessionID,
-			Model:        entry.Model,
-			Language:     usage.NormalizeLanguage(entry.Language),
-			OS:           usage.NormalizeOS(runtime.GOOS),
-			Client:       entry.Client,
-			Entity:       entry.Entity,
-			EntityType:   entityType,
-			IsWrite:      isWrite,
-			LinesAdded:   entry.LinesAdded,
-			LinesRemoved: entry.LinesRemoved,
-			Files:        entry.Files,
-			Raw:          raw,
-			Tool:         entry.Tool,
-			Prompt:       entry.Prompt,
+			Provider:        usage.ProviderClaude,
+			ID:              entry.ID,
+			EventKind:       entry.Kind,
+			SourceFile:      entry.SourceFile,
+			SourceLine:      entry.SourceLine,
+			SourceStart:     entry.SourceStart,
+			SourceEnd:       entry.SourceEnd,
+			Timestamp:       entry.Timestamp,
+			Date:            entry.Date,
+			Project:         entry.Project,
+			ProjectPath:     entry.ProjectPath,
+			SessionID:       entry.SessionID,
+			Model:           entry.Model,
+			ReasoningEffort: effort,
+			Language:        usage.NormalizeLanguage(entry.Language),
+			OS:              usage.NormalizeOS(runtime.GOOS),
+			Client:          entry.Client,
+			ProviderVersion: version,
+			Entity:          entry.Entity,
+			EntityType:      entityType,
+			IsWrite:         isWrite,
+			LinesAdded:      entry.LinesAdded,
+			LinesRemoved:    entry.LinesRemoved,
+			Files:           entry.Files,
+			Raw:             raw,
+			Tool:            entry.Tool,
+			Prompt:          entry.Prompt,
 			Usage: usage.TokenUsage{
 				InputTokens:                tokens.InputTokens,
 				OutputTokens:               tokens.OutputTokens,
@@ -249,6 +270,7 @@ func SummarizeDailyProjects(entries []LoadedEntry) []DailyProjectSummary {
 // the store does on insert; duplicates carry identical content, so which copy
 // survives makes no difference.
 func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage.FileFilter) ([]LoadedEntry, error) {
+	var skipped usage.UnreadableFiles
 	files := UsageFiles(paths, projectFilter)
 	entries := make([]LoadedEntry, 0)
 	seen := make(map[string]bool)
@@ -258,7 +280,8 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 		}
 		fileEntries, err := ReadUsageFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			if projectFilter != "" && entry.Project != projectFilter {
@@ -271,7 +294,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 			entries = append(entries, entry)
 		}
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 // UsageFiles lists the transcripts under paths, most recently modified first,
@@ -280,7 +303,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 // one line — only what is queued first.
 func UsageFiles(paths []string, projectFilter string) []string {
 	files := make([]string, 0)
-	for _, path := range paths {
+	for _, path := range configDirs(paths) {
 		projectsDir := filepath.Join(path, "projects")
 		if isProjectPathSegment(projectFilter) {
 			collectUsageFiles(filepath.Join(projectsDir, projectFilter), &files)
@@ -523,6 +546,14 @@ func parseLine(line []byte, sessionID string) (entries []LoadedEntry) {
 	if !isValidEnvelope(data) {
 		return nil
 	}
+	// A forked session's file opens with a copy of its parent's lines, each
+	// rewritten to the fork's sessionId. The copy and the original share an
+	// event ID, so only one is stored — and which one depends on which file
+	// is read first. Naming the session that made the request keeps the
+	// attribution the same either way.
+	if data.RequestSessionID != nil && *data.RequestSessionID != "" {
+		sessionID = *data.RequestSessionID
+	}
 	base := baseEntry(data, timestamp, sessionID)
 
 	if mayBeEdit {
@@ -627,14 +658,27 @@ func promptOrigin(turnOrigin, text string) string {
 	return ""
 }
 
+// lineEffort is the reasoning level a transcript line names, or "".
+func lineEffort(data UsageEntry) string {
+	for _, level := range []*string{data.Effort, data.PerTurnEffort} {
+		if level != nil && strings.TrimSpace(*level) != "" {
+			return usage.NormalizeEffort(*level)
+		}
+	}
+	return ""
+}
+
 // decodeEnvelope reads the line-level fields one at a time. Claude Code's
 // transcript schema changes often; a field that has taken on a new shape must
 // not discard the rest of a line that is otherwise perfectly usable.
 func decodeEnvelope(raw map[string]json.RawMessage) UsageEntry {
 	var data UsageEntry
 	decodeField(raw, "sessionId", &data.SessionID)
+	decodeField(raw, "requestSessionId", &data.RequestSessionID)
 	decodeField(raw, "timestamp", &data.Timestamp)
 	decodeField(raw, "version", &data.Version)
+	decodeField(raw, "effort", &data.Effort)
+	decodeField(raw, "perTurnEffort", &data.PerTurnEffort)
 	decodeField(raw, "entrypoint", &data.Entrypoint)
 	decodeField(raw, "cwd", &data.CWD)
 	decodeField(raw, "requestId", &data.RequestID)
@@ -1144,6 +1188,48 @@ func tokenTotal(usage TokenUsage) uint64 {
 		usage.OutputTokens +
 		usage.CacheCreationInputTokens +
 		usage.CacheReadInputTokens
+}
+
+// desktopSessionDirs are where the Claude desktop app has kept sessions that
+// run Claude Code with a config directory of their own, a ".claude" somewhere
+// below these whose projects directory holds ordinary transcripts: Cowork
+// under local-agent-mode-sessions, the Code tab under claude-code-sessions.
+// Not every build does. The Windows Store build of December 2026 runs Code
+// sessions against ~/.claude, keeps only metadata here, and runs Cowork in
+// the cloud, leaving no transcript on the machine at all.
+var desktopSessionDirs = []string{"local-agent-mode-sessions", "claude-code-sessions"}
+
+// configDirs expands the given roots into Claude Code config directories: a
+// root is one itself (~/.claude), and the desktop app's data directory also
+// holds one per session. Nothing else in a session is read — its audit.jsonl
+// is a second copy of the same API traffic.
+func configDirs(roots []string) []string {
+	dirs := make([]string, 0, len(roots))
+	for _, root := range roots {
+		dirs = append(dirs, root)
+		for _, name := range desktopSessionDirs {
+			collectConfigDirs(filepath.Join(root, name), &dirs)
+		}
+	}
+	return dirs
+}
+
+func collectConfigDirs(dir string, dirs *[]string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if entry.Name() == ".claude" {
+			*dirs = append(*dirs, path)
+			continue
+		}
+		collectConfigDirs(path, dirs)
+	}
 }
 
 func collectUsageFiles(dir string, files *[]string) {

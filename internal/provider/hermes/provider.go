@@ -24,11 +24,18 @@ func (Provider) ReportsRunningTotals() bool { return true }
 // Provider returns the Hermes Agent provider id.
 func (Provider) Provider() usage.Provider { return usage.ProviderHermes }
 
+// WithFileFilter returns a Hermes provider that leaves a database alone when
+// neither it nor its write-ahead log changed since the previous scan.
+func (p Provider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider {
+	p.Base = p.WithFilterSet(filter)
+	return p
+}
+
 // Entries loads normalized Hermes Agent usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
-	entries, err := loadEntries(p.Paths())
-	if err != nil {
+	entries, err := loadEntries(p.Paths(), p.Filter())
+	if usage.Fatal(err) {
 		return nil, err
 	}
-	return usageprovider.SortEntriesByTimestampDesc(entries), nil
+	return usageprovider.SortEntriesByTimestampDesc(entries), err
 }

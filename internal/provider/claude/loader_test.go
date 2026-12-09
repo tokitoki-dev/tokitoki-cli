@@ -852,3 +852,88 @@ func keys[V any](m map[string]V) []string {
 	}
 	return out
 }
+
+// A forked session's file opens with its parent's lines, rewritten to the
+// fork's sessionId but still naming the session that made each request. Taken
+// from a real fork: the copied call belongs to the parent whichever file is
+// read first, and only the fork's own call belongs to the fork.
+func TestReadUsageFileAttributesForkedLinesToTheRequestingSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "projects", "W--repo", "e8d59191-dc5f-452d-bd82-c5ec3645ccac.jsonl")
+	mkdirAll(t, filepath.Dir(path))
+	writeFile(t, path, `{"timestamp":"2026-12-04T02:25:01.297Z","type":"assistant","cwd":"/repo","sessionId":"e8d59191-dc5f-452d-bd82-c5ec3645ccac","requestSessionId":"c6b9dfad-1e41-4c3e-a22b-6ec182374106","requestId":"req_1","message":{"id":"msg-1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":14076,"cache_read_input_tokens":17643,"output_tokens":50}}}
+{"timestamp":"2026-12-04T02:25:06.689Z","type":"assistant","cwd":"/repo","sessionId":"e8d59191-dc5f-452d-bd82-c5ec3645ccac","requestId":"req_2","message":{"id":"msg-2","model":"claude-opus-5-5","usage":{"input_tokens":4,"cache_creation_input_tokens":26,"cache_read_input_tokens":31790,"output_tokens":6}}}
+`)
+
+	entries, err := ReadUsageFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("len(entries) = %d, want 2", len(entries))
+	}
+	if entries[0].SessionID != "c6b9dfad-1e41-4c3e-a22b-6ec182374106" {
+		t.Fatalf("copied line session = %q, want the parent's", entries[0].SessionID)
+	}
+	if entries[1].SessionID != "e8d59191-dc5f-452d-bd82-c5ec3645ccac" {
+		t.Fatalf("own line session = %q, want the fork's", entries[1].SessionID)
+	}
+}
+
+// Every event of a transcript line carries the Claude Code build that wrote
+// the line.
+func TestConvertEntriesCarriesTheClaudeCodeVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	writeFile(t, path, `{"sessionId":"session-a","timestamp":"2026-05-21T01:02:03Z","version":"2.1.334","entrypoint":"claude-vscode","requestId":"req-1","cwd":"/repo/project-a","message":{"id":"msg-1","model":"claude-sonnet-4-20250514","usage":{"input_tokens":10,"output_tokens":5}}}
+{"sessionId":"session-a","timestamp":"2026-05-21T01:03:03Z","requestId":"req-2","cwd":"/repo/project-a","message":{"id":"msg-2","model":"claude-sonnet-4-20250514","usage":{"input_tokens":10,"output_tokens":5}}}
+`)
+	entries, err := UsageEntriesFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("len(entries) = %d, want 2", len(entries))
+	}
+	if entries[0].ProviderVersion != "2.1.334" || entries[0].Client != "claude-vscode" {
+		t.Fatalf("version / client = %q / %q, want the build and where it ran, separately", entries[0].ProviderVersion, entries[0].Client)
+	}
+	if entries[1].ProviderVersion != "" {
+		t.Fatalf("version = %q, want none for a line that names none", entries[1].ProviderVersion)
+	}
+}
+
+func TestDesktopSessionsAreReadLikeClaudeCode(t *testing.T) {
+	home := t.TempDir()
+	cli := filepath.Join(home, ".claude")
+	app := filepath.Join(home, "AppData", "Roaming", "Claude")
+	line := func(id string) string {
+		return `{"timestamp":"2026-12-01T01:02:03Z","sessionId":"s","requestId":"req-` + id + `","message":{"id":"msg-` + id + `","model":"claude","usage":{"input_tokens":1,"output_tokens":1}}}` + "\n"
+	}
+	cowork := filepath.Join(app, "local-agent-mode-sessions", "acct", "org", "local_1")
+	code := filepath.Join(app, "claude-code-sessions", "acct", "org", "local_2")
+	write := func(path, content string) {
+		mkdirAll(t, filepath.Dir(path))
+		writeFile(t, path, content)
+	}
+	write(filepath.Join(cowork, ".claude", "projects", "-sessions-x", "cowork-session.jsonl"), line("a"))
+	write(filepath.Join(code, ".claude", "projects", "-repo", "code-session.jsonl"), line("b"))
+	// The same request again: a copy in the session's audit log, and one the
+	// CLI kept too. Neither may count twice.
+	write(filepath.Join(cowork, "audit.jsonl"), line("a")+line("c"))
+	write(filepath.Join(cli, "projects", "-repo", "code-session.jsonl"), line("b"))
+
+	files := UsageFiles([]string{cli, app}, "")
+	if len(files) != 3 {
+		t.Fatalf("files = %v, want the three transcripts", files)
+	}
+	entries, err := LoadEntriesFromPaths([]string{cli, app}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := map[string]bool{}
+	for _, entry := range entries {
+		sessions[entry.SessionID] = true
+	}
+	if len(entries) != 2 || !sessions["cowork-session"] || !sessions["code-session"] {
+		t.Fatalf("entries = %d in sessions %v, want one call in each session", len(entries), sessions)
+	}
+}

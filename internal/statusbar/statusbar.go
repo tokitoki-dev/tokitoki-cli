@@ -1,6 +1,6 @@
 // Package statusbar fetches the figure an editor's status bar shows — today's
 // active time and tokens for the account behind the API key — and keeps the
-// last answer on disk so a status bar has something to show while offline.
+// last answer so a status bar has something to show while offline.
 package statusbar
 
 import (
@@ -10,16 +10,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
-	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
-
-// CacheFile is the data file holding the last report the server gave.
-const CacheFile = "today.json"
 
 // Report is the server's answer (tracklm-nextjs lib/statusbar.ts), plus two
 // fields of local provenance. The figure is computed server-side on the
@@ -98,35 +93,18 @@ func Fetch(ctx context.Context, baseURL, apiKey, project string) (Report, error)
 	return report, nil
 }
 
-// Save writes the report as the last known answer. Written to a sibling and
-// renamed, so a reader never sees a half-written file.
-func Save(dataDir string, report Report) error {
-	path := store.DataPath(dataDir, CacheFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	data, err := json.Marshal(report)
-	if err != nil {
-		return err
-	}
-	staging := path + ".tmp"
-	if err := os.WriteFile(staging, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(staging, path)
+// Save keeps the report as the last known answer.
+func Save(db *usagedb.DB, report Report) error {
+	return db.SetMeta(usagedb.MetaToday, report)
 }
 
 // Load returns the last saved report, marked stale. ok is false when none
-// was ever saved; an unreadable file counts as none. The project share is
+// was ever saved; an unreadable one counts as none. The project share is
 // kept only when it is the project asked for now: another window's project
 // is not an answer about this one, while the account total is the same
 // whichever window asks.
-func Load(dataDir, project string) (report Report, ok bool) {
-	data, err := os.ReadFile(store.DataPath(dataDir, CacheFile))
-	if err != nil {
-		return Report{}, false
-	}
-	if err := json.Unmarshal(data, &report); err != nil || report.Date == "" {
+func Load(db *usagedb.DB, project string) (report Report, ok bool) {
+	if !db.Meta(usagedb.MetaToday, &report) || report.Date == "" {
 		return Report{}, false
 	}
 	if report.Project != nil && report.Project.Name != project {

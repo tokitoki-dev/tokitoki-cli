@@ -27,7 +27,7 @@ import (
 
 const (
 	maxSizeMB  = 5
-	maxBackups = 3
+	maxBackups = 1
 	maxAgeDays = 30
 )
 

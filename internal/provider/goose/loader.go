@@ -14,14 +14,22 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 )
 
-func loadEntries(paths []string) ([]usage.Entry, error) {
+func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	dbPaths := dbPaths(paths)
 	entries := make([]usage.Entry, 0)
 	seen := make(map[string]bool)
 	for _, dbPath := range dbPaths {
+		// Every row is a session's running total, so there is no reading
+		// part of the table — but a database nobody wrote to has no total
+		// that moved.
+		if !agentdb.SQLiteChanged(dbPath, filter) {
+			continue
+		}
 		dbEntries, err := loadDatabase(dbPath)
 		if err != nil {
-			return nil, err
+			skipped.Add(dbPath, err)
+			continue
 		}
 		for _, entry := range dbEntries {
 			key := dbPath + ":" + entry.SessionID
@@ -33,7 +41,7 @@ func loadEntries(paths []string) ([]usage.Entry, error) {
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func dbPaths(paths []string) []string {
@@ -58,11 +66,12 @@ func dbPaths(paths []string) []string {
 }
 
 func loadDatabase(path string) ([]usage.Entry, error) {
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 
 	// Older Goose databases predate sessions.updated_at and working_dir.
 	// Selecting NULL in their place gives every schema the same row shape.

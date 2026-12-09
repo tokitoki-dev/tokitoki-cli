@@ -97,10 +97,14 @@ func TestStoreEntryFileChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	entries = apiCalls(entries)
 	if len(entries) != 1 {
-		t.Fatalf("entries = %d, want 1", len(entries))
+		t.Fatalf("api calls = %d, want 1", len(entries))
 	}
 	entry := entries[0]
+	if entry.ProviderVersion != "1.0.73" {
+		t.Fatalf("version = %q, want the CLI's 1.0.73", entry.ProviderVersion)
+	}
 	if entry.LinesAdded != 12 || entry.LinesRemoved != 3 {
 		t.Fatalf("lines = +%d/-%d, want +12/-3", entry.LinesAdded, entry.LinesRemoved)
 	}
@@ -124,7 +128,7 @@ func TestOTelEntryDroppedWhenStoreRecordsSameCall(t *testing.T) {
 	// row, in OpenTelemetry form: input 30483 with 7296 cached reads, output
 	// 289 with 64 reasoning tokens inside.
 	providertest.WriteFile(t, filepath.Join(dir, "otel", "copilot.jsonl"),
-		`{"type":"span","traceId":"trace-1","spanId":"span-1","name":"chat mai-code-1-flash","endTime":[1785806389,344000000],"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"mai-code-1-flash","gen_ai.conversation.id":"session-1","gen_ai.usage.input_tokens":30483,"gen_ai.usage.output_tokens":225,"gen_ai.usage.cache_read.input_tokens":7296,"gen_ai.usage.reasoning.output_tokens":64}}`+"\n"+
+		`{"type":"span","traceId":"trace-1","spanId":"span-1","name":"chat mai-code-1-flash","endTime":[1785806389,344000000],"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"mai-code-1-flash","gen_ai.conversation.id":"session-1","gen_ai.usage.input_tokens":30483,"gen_ai.usage.output_tokens":289,"gen_ai.usage.cache_read.input_tokens":7296,"gen_ai.usage.reasoning.output_tokens":64}}`+"\n"+
 			`{"type":"span","traceId":"trace-2","spanId":"span-2","name":"chat mai-code-1-flash","endTime":[1785900000,0],"attributes":{"gen_ai.operation.name":"chat","gen_ai.response.model":"mai-code-1-flash","gen_ai.conversation.id":"session-2","gen_ai.usage.input_tokens":100,"gen_ai.usage.output_tokens":50}}`+"\n")
 
 	entries, err := Provider{}.WithPaths([]string{dir}).Entries()

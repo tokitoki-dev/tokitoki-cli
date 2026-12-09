@@ -93,10 +93,11 @@ jobs:
             exit 1
           fi
 
-          # Same rule for the server. Every local target stamps the development
-          # server so no local build can reach production; a release that lost
-          # its stamp would ship pointing at localhost and upload nothing.
-          got_url="$(dist/tokitoki-linux-amd64 server-url)"
+          # The server is production unless the data directory's
+          # config/server_url says otherwise. An empty home has none, so this
+          # is the code's own default: a release whose default had drifted
+          # fails here instead of shipping.
+          got_url="$(HOME=/tmp/release-check dist/tokitoki-linux-amd64 server-url)"
           if [ "$got_url" != "$EXPECTED_SERVER_URL" ]; then
             echo "release binary reports to '$got_url', want $EXPECTED_SERVER_URL" >&2
             exit 1

@@ -3,6 +3,7 @@ package usage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -28,6 +29,12 @@ const (
 	ProviderOpenCode  Provider = "opencode"
 	ProviderGoose     Provider = "goose"
 	ProviderWorkbuddy Provider = "workbuddy"
+	// ProviderAntigravity is Google Antigravity — the desktop app, the IDE
+	// and the CLI that took over from Gemini CLI. They share one data format.
+	ProviderAntigravity Provider = "antigravity"
+	// ProviderCursor is the Cursor desktop app, which its maker renamed Grok
+	// Build in late 2026. The data kept Cursor's name, and so does the id.
+	ProviderCursor Provider = "cursor"
 )
 
 const UnknownLanguage = "Unknown"
@@ -144,6 +151,25 @@ func NormalizeProject(name string) string {
 // wasted work. A nil FileFilter parses everything.
 type FileFilter func(path string) bool
 
+// RowCursor is where a scan stopped reading one database table. Position is
+// the last row id read, or the latest update time seen; Mark is a fingerprint
+// of something that must still be there for Position to mean what it did —
+// when the database has been replaced, the mark no longer matches and the
+// table is read from the start.
+type RowCursor struct {
+	Position int64
+	Mark     string
+}
+
+// RowCursors keeps one RowCursor per table across scans. A provider loads
+// the cursor a table was left at, and saves where it has now read up to; what
+// it saves is recorded only once the events of the scan are stored, so a scan
+// that fails reads the same rows again. A nil RowCursors reads everything.
+type RowCursors interface {
+	Load(key string) (RowCursor, bool)
+	Save(key string, cursor RowCursor)
+}
+
 type TokenUsage struct {
 	InputTokens              uint64 `json:"input_tokens"`
 	OutputTokens             uint64 `json:"output_tokens"`
@@ -199,8 +225,16 @@ type FileChange struct {
 // (empty, relative, or the filesystem root), so callers keep their fallback.
 func ProjectFromCWD(cwd string) (string, string, bool) {
 	clean := strings.TrimSpace(cwd)
-	if clean == "" || !filepath.IsAbs(clean) {
+	if clean == "" || !IsAbs(clean) {
 		return "", "", false
+	}
+	if isPosixAbs(clean) {
+		clean = path.Clean(clean)
+		name := path.Base(clean)
+		if name == "/" || strings.TrimSpace(name) == "" {
+			return "", "", false
+		}
+		return clean, name, true
 	}
 	clean = filepath.Clean(clean)
 	name := filepath.Base(clean)
@@ -208,6 +242,19 @@ func ProjectFromCWD(cwd string) (string, string, bool) {
 		return "", "", false
 	}
 	return clean, name, true
+}
+
+// IsAbs reports whether an agent recorded an absolute path. A path starting
+// with one "/" is absolute whatever this machine runs: on Windows it is what
+// an agent inside WSL recorded, and the scanner later turns it into a path
+// Windows can open (see package wsl). Until then it stays in Linux's form,
+// forward slashes and all.
+func IsAbs(p string) bool {
+	return filepath.IsAbs(p) || isPosixAbs(p)
+}
+
+func isPosixAbs(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 // CountLines counts the source lines in a blob of file content. A trailing
@@ -225,17 +272,21 @@ func CountLines(content string) uint64 {
 
 // ResolvePath makes a file path recorded by an agent absolute, interpreting a
 // relative one against the working directory the agent ran in.
-func ResolvePath(cwd, path string) string {
-	path = strings.TrimSpace(path)
+func ResolvePath(cwd, recorded string) string {
+	recorded = strings.TrimSpace(recorded)
 	switch {
-	case path == "":
+	case recorded == "":
 		return ""
-	case filepath.IsAbs(path):
-		return filepath.Clean(path)
+	case isPosixAbs(recorded):
+		return path.Clean(recorded)
+	case filepath.IsAbs(recorded):
+		return filepath.Clean(recorded)
 	case strings.TrimSpace(cwd) == "":
-		return path
+		return recorded
+	case isPosixAbs(strings.TrimSpace(cwd)):
+		return path.Join(strings.TrimSpace(cwd), filepath.ToSlash(recorded))
 	default:
-		return filepath.Join(cwd, path)
+		return filepath.Join(cwd, recorded)
 	}
 }
 
@@ -275,6 +326,27 @@ func (e *Entry) ApplyFileChange(change FileChange) {
 	e.EntityType = "file"
 }
 
+// What kind of activity an event is — the server's closed set, which every
+// event names itself rather than leaving the server to assume one.
+//
+// SourceTypeApp marks a frontmost-app heartbeat: Provider is the app's own id
+// (a macOS bundle id) and Client its name. It answers which apps the time went
+// to, not what it was for: it names no project, and no figure of coding time
+// counts it — here or on the server (0080).
+const (
+	SourceTypeAI  = "ai"
+	SourceTypeIDE = "ide"
+	SourceTypeApp = "app"
+)
+
+// AnonymousAppProvider is the Provider of an app heartbeat that says when
+// and nothing about which app: one its client was told not to name. It
+// keeps the day's app time whole — the app before it stops being credited
+// when someone switches away — while the app itself stays on the machine.
+// Under Tokitoki's own reverse-DNS prefix, so no real bundle id is it; the
+// server shows it as "Unnamed apps".
+const AnonymousAppProvider = "dev.tokitoki.anonymous-app"
+
 type Entry struct {
 	Provider    Provider  `json:"provider"`
 	ID          string    `json:"id,omitempty"`
@@ -290,17 +362,31 @@ type Entry struct {
 	ProjectPath string    `json:"project_path,omitempty"`
 	SessionID   string    `json:"session_id,omitempty"`
 	Model       string    `json:"model,omitempty"`
-	Language    string    `json:"language"`
+	// ReasoningEffort is the level a request was made at — "low", "medium",
+	// "high" — as the agent records it, lower-cased. It stands beside Model
+	// and is never folded into it or cut out of it: Model stays exactly what
+	// the agent wrote, and agents do not agree on whether the level belongs
+	// in the name. Set on api_call events, and empty when the agent does not
+	// say (server migration 0084).
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Language        string `json:"language"`
 	// OS is the operating system of the machine that produced this entry,
 	// e.g. "macOS", "Windows", "Linux".
 	OS string `json:"os,omitempty"`
 	// Client is the human-readable IDE or app source the request came from.
 	// VS Code plugins are normalized across providers, but standalone apps
 	// remain product-specific, e.g. "VS Code", "Codex Desktop", "Claude CLI".
-	Client     string `json:"client,omitempty"`
-	Entity     string `json:"entity,omitempty"`
-	EntityType string `json:"entity_type,omitempty"`
-	Branch     string `json:"branch,omitempty"`
+	Client string `json:"client,omitempty"`
+	// ProviderVersion is the version of whatever Provider names — the agent
+	// that made the call, the editor the heartbeat came from — as that
+	// program reports it: "2.1.334", "0.173.0". One version per event, and
+	// never this CLI's or an editor plugin's: those describe who reported the
+	// event, and travel in the User-Agent and in Raw["plugin"]. Empty when
+	// the source does not say.
+	ProviderVersion string `json:"provider_version,omitempty"`
+	Entity          string `json:"entity,omitempty"`
+	EntityType      string `json:"entity_type,omitempty"`
+	Branch          string `json:"branch,omitempty"`
 	// GitRemote is the remote of the git checkout the work is in, set only
 	// when ProjectPath is that checkout's root (project.Result.GitRemote).
 	GitRemote string `json:"git_remote,omitempty"`
@@ -320,6 +406,14 @@ type Entry struct {
 	Tool *ToolCall `json:"tool,omitempty"`
 	// Prompt is set on prompt and prompt_end events, and only there.
 	Prompt *PromptTurn `json:"prompt,omitempty"`
+}
+
+// NormalizeEffort spells a reasoning level the one way events carry it: the
+// agent's own word, trimmed and lower-cased. Nothing is mapped or guessed —
+// "none" is a level a person chose and stays; an agent that names no level
+// gives the empty string.
+func NormalizeEffort(level string) string {
+	return strings.ToLower(strings.TrimSpace(level))
 }
 
 // NormalizeOS maps a Go runtime.GOOS value to a human-readable name.

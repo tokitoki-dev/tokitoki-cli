@@ -9,37 +9,33 @@ import (
 	"strings"
 )
 
-// A build has an identity: the server it reports to and the directory, under
-// the user's home, where it keeps its state. Both are build parameters, never
-// read from the environment at run time — a binary launched from an app, an
-// editor plugin, a systemd unit or a bare shell must be the same binary in
-// every case, and an override that lives in the environment is exactly what
-// is missing in one of them. `tokitoki server-url` and `tokitoki data-dir`
-// print what a binary was built with.
+// A build has an identity: the directory, under the user's home, where it
+// keeps its state. It is a build parameter, never read from the environment
+// at run time — a binary launched from an app, an editor plugin, a systemd
+// unit or a bare shell must be the same binary in every case, and an
+// override that lives in the environment is exactly what is missing in one
+// of them. `tokitoki data-dir` prints what a binary was built with.
 //
-// The defaults are the DEVELOPMENT identity, and that direction is the whole
-// design. Stamps get forgotten: `go test`, `go run`, an IDE's debug button and
-// a front-end's build script that remembered the version and nothing else all
-// produce an unstamped binary. When unstamped meant installed, every one of
-// those read the user's real key, wrote to their real queue, and talked to
-// production — tests included, which pinged the live server on every run.
-// Forgetting has to be safe, so forgetting gets you the development server
-// and a directory no installed binary touches.
+// The default is the DEVELOPMENT directory, so that a build which forgets the
+// stamp — `go test`, `go run`, an IDE — can never touch a user's installed
+// state. The release targets claim .tokitoki out loud:
 //
-// The installed identity is therefore something a build must claim out loud:
+//	-ldflags "-X .../internal/config.DataDirName=.tokitoki"
 //
-//	-ldflags "-X .../internal/config.ServerURL=https://tokitoki.dev
-//	          -X .../internal/config.DataDirName=.tokitoki"
-//
-// Only the Makefile's release targets do, and the release workflow runs the
-// built binary and refuses to publish one that reports anything else — so the
-// failure mode of a lost stamp is a failed release, not a quiet one. `go
-// install <module>@vX.Y.Z` bypasses the Makefile and so yields a development
-// binary; it is not a supported way to install Tokitoki. Releases are.
+// and the release workflow runs the built binary and refuses to publish one
+// that reports anything else.
+
+// DefaultServerURL is the server a binary reports to unless its data
+// directory says otherwise: production.
+const DefaultServerURL = "https://tokitoki.dev"
 
 // ServerURL is the Tokitoki server this binary talks to — usage uploads,
-// update checks, key verification, the dashboard link, all of it.
-var ServerURL = "http://localhost:9093"
+// update checks, key verification, the dashboard link, all of it. It starts
+// as DefaultServerURL; at startup the command line replaces it with the one
+// in the data directory's config/server_url when that file is there, which is
+// how a development or test install points at its own server. Read the
+// value through usageupload.BaseURL.
+var ServerURL = DefaultServerURL
 
 // DataDirName is the hidden directory, under the user's home directory, where
 // this binary keeps all of its state: filepath.Join(os.UserHomeDir(),
@@ -66,9 +62,15 @@ func Validate() error {
 	if strings.ContainsAny(DataDirName, `/\`) || DataDirName == "." || DataDirName == ".." {
 		return fmt.Errorf("data directory name %q must be a single directory name, not a path; check the -X config.DataDirName build stamp", DataDirName)
 	}
-	parsed, err := url.Parse(strings.TrimSpace(ServerURL))
+	return nil
+}
+
+// ValidServerURL reports whether value can be the server: an http(s) URL with
+// a host.
+func ValidServerURL(value string) error {
+	parsed, err := url.Parse(strings.TrimSpace(value))
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("server URL %q must be an http(s) URL with a host; check the -X config.ServerURL build stamp", ServerURL)
+		return fmt.Errorf("server URL %q must be an http(s) URL with a host", value)
 	}
 	return nil
 }

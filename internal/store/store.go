@@ -182,9 +182,11 @@ func (s *FileStore) SaveHostname(hostname string) error {
 }
 
 // writeFileLocked writes value+"\n" to path with owner-only permissions, via
-// a temp file renamed into place so readers never see a torn write.
+// a temp file renamed into place so readers never see a torn write. The temp
+// file is created beside its target: a run killed mid-write leaves it in the
+// directory it belongs to, not at the top of the data directory.
 func (s *FileStore) writeFileLocked(path, value string) error {
-	tmp, err := os.CreateTemp(s.dir, "."+filepath.Base(path)+".tmp.")
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp.")
 	if err != nil {
 		return err
 	}
@@ -263,7 +265,7 @@ func migrateOldDataStructure(dir string) error {
 	}
 
 	// Migrate lock files to state/
-	lockFiles := []string{"tokitoki.lock", "upgrade.lock", "upload.lock"}
+	lockFiles := []string{"tokitoki.lock", "upgrade.lock"}
 	for _, lockFile := range lockFiles {
 		oldLockPath := filepath.Join(dir, lockFile)
 		newLockPath := filepath.Join(dir, stateDirName, lockFile)

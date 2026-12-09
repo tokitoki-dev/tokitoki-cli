@@ -7,6 +7,7 @@ package usagedb
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +16,8 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/codex"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -43,7 +45,8 @@ CREATE TABLE IF NOT EXISTS scanned_files (
 	path     TEXT PRIMARY KEY,
 	size     INTEGER NOT NULL,
 	mtime_ns INTEGER NOT NULL,
-	offset   INTEGER NOT NULL DEFAULT 0
+	offset   INTEGER NOT NULL DEFAULT 0,
+	mark     TEXT
 );
 CREATE TABLE IF NOT EXISTS session_totals (
 	provider   TEXT NOT NULL,
@@ -51,7 +54,29 @@ CREATE TABLE IF NOT EXISTS session_totals (
 	usage      TEXT NOT NULL,
 	PRIMARY KEY (provider, session_id)
 );
+CREATE TABLE IF NOT EXISTS meta (
+	key        TEXT PRIMARY KEY,
+	value      TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL
+);
 `
+
+// Retention is how far back events are kept, by the time they happened. It is
+// also the longest window `tokitoki stats` can answer for: asking the database
+// about days it no longer holds would return a quiet undercount.
+const Retention = 90 * 24 * time.Hour
+
+// The meta table holds what Tokitoki has to remember between runs that is not
+// an event: when a periodic job last ran, where the log forwarder stopped
+// reading, the last answer the server gave. One row per key. These were once
+// a file each under state/ and data/; see importLegacyFiles.
+const (
+	MetaToday      = "today"
+	MetaLogCursor  = "log-cursor"
+	MetaLogShipped = "log-shipped"
+	// MetaAppUpload is when an app heartbeat last set off an upload.
+	MetaAppUpload = "app-upload"
+)
 
 // FileState is the stat snapshot of a source file at the time it was last
 // successfully scanned. A file whose current stat matches its stored state
@@ -69,6 +94,12 @@ type FileState struct {
 	// means parse from the beginning — the correct default both for files
 	// never seen before and for rows written by versions predating resume.
 	Offset int64
+
+	// Mark is set only on the rows that stand for a database table rather
+	// than a file (path "<database>#<table>"). There Offset is the cursor —
+	// the last row read — and Mark fingerprints what must still be in the
+	// table for that cursor to hold; see usage.RowCursor.
+	Mark string
 }
 
 type DB struct {
@@ -88,6 +119,16 @@ func Open(path string) (*DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	fresh, err := isFreshDatabase(db)
+	// A file born this instant is switched to WAL by the first connection's
+	// pragma. Two processes racing for that switch — a sync and an app
+	// heartbeat started together on a fresh install — get SQLITE_BUSY at
+	// once: SQLite refuses rather than waits, so busy_timeout never applies.
+	// The loser tries again; once the file is in WAL mode the pragma does
+	// nothing and nothing races again.
+	for attempt := 1; isBusy(err) && attempt < openAttempts; attempt++ {
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+		fresh, err = isFreshDatabase(db)
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("inspect usage db: %w", err)
@@ -102,13 +143,24 @@ func Open(path string) (*DB, error) {
 	if fresh {
 		err = stampVersion(db)
 	} else {
-		err = migrate(db)
+		// The data directory holding <dir>/data/<file>: where an older
+		// binary left the files this one keeps in the database.
+		err = migrate(db, filepath.Dir(filepath.Dir(path)))
 	}
 	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate usage db: %w", err)
 	}
 	return &DB{db: db}, nil
+}
+
+// openAttempts bounds that retry: under two seconds of waiting in all.
+const openAttempts = 20
+
+// isBusy reports SQLITE_BUSY in any of its extended forms.
+func isBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 func isFreshDatabase(db *sql.DB) (bool, error) {
@@ -148,9 +200,16 @@ func stampVersion(db *sql.DB) error {
 //
 // Version 7 clears it once more: prompts became events (prompt, prompt_end),
 // and the questions already on disk are only reached by reading them again.
-const eventSchemaVersion = 7
+//
+// Version 8 takes in the state an older binary kept as files (see
+// importLegacyFiles). Everything that reads that state reads the meta table
+// and nothing else, so this is the one place the files are ever looked at.
+//
+// Version 9 adds scanned_files.mark, for the rows that track a database table
+// instead of a file. Existing rows are files and have none.
+const eventSchemaVersion = 9
 
-func migrate(db *sql.DB) error {
+func migrate(db *sql.DB, dataDir string) error {
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
@@ -180,7 +239,44 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if version < 8 {
+		if err := importLegacyFiles(db, dataDir); err != nil {
+			return err
+		}
+	}
+	if version < 9 {
+		if err := addColumn(db, `ALTER TABLE scanned_files ADD COLUMN mark TEXT`); err != nil {
+			return err
+		}
+	}
 	return stampVersion(db)
+}
+
+// legacyFiles are the JSON files an older binary kept beside the database,
+// by the meta key that replaced each. Their content is stored as it is: the
+// meta values are the same JSON.
+var legacyFiles = map[string]string{
+	MetaToday:      "data/today.json",
+	MetaLogCursor:  "state/log-cursor.json",
+	MetaLogShipped: "state/log-shipped.json",
+}
+
+// importLegacyFiles copies those files into the meta table. A missing or
+// unreadable file is state that starts over, as it always was. The files are
+// left where they are: removing what an older binary wrote is housekeeping's
+// job (store.RemoveLegacyFiles), and an older binary may write them again.
+func importLegacyFiles(db *sql.DB, dataDir string) error {
+	now := time.Now().Unix()
+	for key, name := range legacyFiles {
+		data, err := os.ReadFile(filepath.Join(dataDir, filepath.FromSlash(name)))
+		if err != nil || !json.Valid(data) {
+			continue
+		}
+		if _, err := db.Exec(`INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES (?, ?, ?)`, key, string(data), now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // addColumn runs an ALTER TABLE ADD COLUMN that may already have been applied.
@@ -326,8 +422,15 @@ func insertEvent(stmt *sql.Stmt, entry usage.Entry) (int, error) {
 	if entry.ID == "" {
 		return 0, fmt.Errorf("usage event id is required")
 	}
-	entry.Language = usage.NormalizeLanguage(entry.Language)
-	entry.Project = usage.NormalizeProject(entry.Project)
+	// An unnamed project or language is "Unknown" for an agent or an editor:
+	// they always work on some file in some folder, only not one that could
+	// be named. An app heartbeat is about neither and keeps both empty —
+	// "Unknown" there would claim a project and a file type that do not
+	// exist (server migration 0078).
+	if entry.SourceType != usage.SourceTypeApp {
+		entry.Language = usage.NormalizeLanguage(entry.Language)
+		entry.Project = usage.NormalizeProject(entry.Project)
+	}
 	// Every stored event names its kind. Providers that predate the
 	// field only ever produced API calls, so that is what an unset kind
 	// means — stated here once rather than defaulted by every reader.
@@ -417,7 +520,7 @@ func (s *DB) InsertGrowth(totals []usage.Entry) (int, error) {
 
 // ScannedFiles returns the stat snapshot of every file recorded as scanned.
 func (s *DB) ScannedFiles() (map[string]FileState, error) {
-	rows, err := s.db.Query(`SELECT path, size, mtime_ns, offset FROM scanned_files`)
+	rows, err := s.db.Query(`SELECT path, size, mtime_ns, offset, COALESCE(mark, '') FROM scanned_files`)
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +530,7 @@ func (s *DB) ScannedFiles() (map[string]FileState, error) {
 	for rows.Next() {
 		var path string
 		var state FileState
-		if err := rows.Scan(&path, &state.Size, &state.MtimeNS, &state.Offset); err != nil {
+		if err := rows.Scan(&path, &state.Size, &state.MtimeNS, &state.Offset, &state.Mark); err != nil {
 			return nil, err
 		}
 		states[path] = state
@@ -448,18 +551,25 @@ func (s *DB) UpsertScannedFiles(states map[string]FileState) error {
 	}
 	defer tx.Rollback()
 
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO scanned_files (path, size, mtime_ns, offset) VALUES (?, ?, ?, ?)`)
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO scanned_files (path, size, mtime_ns, offset, mark) VALUES (?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
 	for path, state := range states {
-		if _, err := stmt.Exec(path, state.Size, state.MtimeNS, state.Offset); err != nil {
+		if _, err := stmt.Exec(path, state.Size, state.MtimeNS, state.Offset, nullIfEmpty(state.Mark)); err != nil {
 			return fmt.Errorf("save scanned file %q: %w", path, err)
 		}
 	}
 	return tx.Commit()
+}
+
+func nullIfEmpty(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 // PendingEvents returns events due for upload at now, newest first. A limit
@@ -672,14 +782,94 @@ func (s *DB) MarkEventsUploadFailed(ids []string, message string) error {
 	WHERE id = ?`)
 }
 
-// PruneUploaded deletes uploaded events older than before and returns how
-// many were removed.
-func (s *DB) PruneUploaded(before time.Time) (int64, error) {
-	result, err := s.db.Exec(`DELETE FROM usage_events WHERE status = 'uploaded' AND uploaded_at < ?`, before.Unix())
+// Prune deletes events that happened before the given time and have nothing
+// left to do: the server took them or turned them down. Events still waiting
+// to be sent are kept however old they are.
+//
+// Age is the event's own time, not the time it was uploaded. A re-read of the
+// whole history (see eventSchemaVersion) queues years of events at once; they
+// are sent, and the next prune removes them again, instead of every one of
+// them starting a fresh retention period on the day it was re-sent.
+func (s *DB) Prune(before time.Time) (int64, error) {
+	result, err := s.db.Exec(`DELETE FROM usage_events WHERE ts < ? AND status IN ('uploaded', 'rejected')`, before.Unix())
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+// compactAbove is how much unused space the file may carry before Compact
+// gives it back. Deleting rows only marks their pages free; SQLite reuses
+// them and never returns them, so a file that once held a year of events
+// stays that size forever.
+const compactAbove = 32 << 20
+
+// Compact rewrites the database without its unused pages when they add up to
+// more than compactAbove, and reports whether it did. It needs the file to
+// itself for the moment it takes: another process in the middle of a write
+// makes it fail with SQLITE_BUSY, and the next attempt is as good as this one.
+func (s *DB) Compact() (bool, error) {
+	var free, pageSize int64
+	if err := s.db.QueryRow(`PRAGMA freelist_count`).Scan(&free); err != nil {
+		return false, err
+	}
+	if err := s.db.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
+		return false, err
+	}
+	if free*pageSize < compactAbove {
+		return false, nil
+	}
+	if _, err := s.db.Exec(`VACUUM`); err != nil {
+		return false, err
+	}
+	// The rewrite went through the write-ahead log, which is now as large as
+	// the database was.
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// Due reports whether at least every has passed since key was last claimed,
+// and claims it in the same statement — so of any number of processes asking
+// at once, one is told yes. The claim is made before the work it guards: a
+// job that fails is throttled the same as one that succeeds. An interval of
+// zero always claims.
+func (s *DB) Due(key string, every time.Duration) (bool, error) {
+	now := time.Now().Unix()
+	result, err := s.db.Exec(`
+		INSERT INTO meta (key, updated_at) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at
+		WHERE meta.updated_at <= ?`, key, now, now-int64(every/time.Second))
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed > 0, err
+}
+
+// Meta decodes the JSON stored under key into target and reports whether
+// there was any. A missing or undecodable value leaves target as it was:
+// state that cannot be read is state that starts over.
+func (s *DB) Meta(key string, target any) bool {
+	var value string
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&value); err != nil {
+		return false
+	}
+	return json.Unmarshal([]byte(value), target) == nil
+}
+
+// SetMeta stores value under key as JSON.
+func (s *DB) SetMeta(key string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO meta (key, value, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+		key, string(data), time.Now().Unix())
+	return err
 }
 
 func (s *DB) updateEach(ids []string, exec func(*sql.Stmt, string) error, query string) error {

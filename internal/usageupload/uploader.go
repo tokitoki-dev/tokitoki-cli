@@ -14,13 +14,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
@@ -31,9 +31,6 @@ const (
 	// MAX_BATCH_EVENTS = 5000); one batch is one server-side transaction.
 	// Larger batches reduce network round-trips and amortize HTTP overhead.
 	queueBatchSize = 5000
-
-	// uploadedRetention is how long uploaded events are kept before pruning.
-	uploadedRetention = 30 * 24 * time.Hour
 
 	// uploadLease is how long a claimed batch stays claimed.
 	//
@@ -54,19 +51,22 @@ type Payload struct {
 // DevicePayload labels which machine a batch came from. It is display metadata
 // only — event identity is the content hash in Event.ID, and the server dedupes
 // on (user, event id). Nothing here may affect whether an event is stored.
+//
+// The build that sent the batch — version, OS, architecture — is in the
+// User-Agent header, which is where the server reads it.
 type DevicePayload struct {
-	Name       string `json:"name,omitempty"`
-	Platform   string `json:"platform,omitempty"`
-	AppVersion string `json:"app_version,omitempty"`
+	Name string `json:"name,omitempty"`
 }
 
 type Event struct {
-	ID             string `json:"id"`
-	Provider       string `json:"provider"`
-	SourceType     string `json:"source_type,omitempty"`
-	SourceProvider string `json:"source_provider,omitempty"`
-	EventKind      string `json:"event_kind,omitempty"`
-	Timestamp      string `json:"timestamp"`
+	ID string `json:"id"`
+	// Provider is what produced the event: the agent, the editor, the app. It
+	// is sent once, under the name the server's column has (server migration
+	// 0078). Earlier CLIs also sent a source_provider field with the same value.
+	Provider   string `json:"provider"`
+	SourceType string `json:"source_type,omitempty"`
+	EventKind  string `json:"event_kind,omitempty"`
+	Timestamp  string `json:"timestamp"`
 	// The machine's IANA zone ("Asia/Tokyo"), omitted when it cannot be
 	// resolved — see usage.MachineTimezone. Never a fixed abbreviation like
 	// "JST": those are ambiguous across regions and cannot be re-expanded.
@@ -77,21 +77,26 @@ type Event struct {
 	// Australia/Lord_Howe — is a pure function of the two. Sending it as well
 	// would be a second copy of a derived value, and the copy is what goes
 	// stale when tzdata is corrected.
-	Timezone        string `json:"timezone,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	Project         string `json:"project"`
+	Timezone  string `json:"timezone,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	// Project and Language are always set on an agent's or an editor's event
+	// — "Unknown" when nothing could be named — and never on an app's, which
+	// is about no project and no file (server migration 0078).
+	Project         string `json:"project,omitempty"`
 	ProjectPathHash string `json:"project_path_hash,omitempty"`
 	Model           string `json:"model,omitempty"`
-	Language        string `json:"language"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Language        string `json:"language,omitempty"`
 	OS              string `json:"os,omitempty"`
 	Client          string `json:"client,omitempty"`
+	ProviderVersion string `json:"provider_version,omitempty"`
 	Entity          string `json:"entity,omitempty"`
 	EntityType      string `json:"entity_type,omitempty"`
 	Branch          string `json:"branch,omitempty"`
 	// GitRemote is the project's git remote as the checkout has it, less any
 	// credentials; the server keeps it on the project, not the event.
 	GitRemote string `json:"git_remote,omitempty"`
-	// No `editor` field: on a heartbeat it duplicated SourceProvider and
+	// No `editor` field: on a heartbeat it duplicated Provider and
 	// Client, on an AI event it was never set, and the server stopped storing
 	// it (server migration 0060). The server still accepts it from older CLIs.
 	Category                 string             `json:"category,omitempty"`
@@ -147,7 +152,6 @@ func Upload(ctx context.Context, settings agent.Settings, events []usage.Entry) 
 // 3. Rejected                    - never retried (status stays rejected)
 // 4. Uploaded/Duplicate          - ignored (already processed)
 //
-// Uploaded events older than uploadedRetention are pruned before sending.
 // SyncPending continues until all pending+failed events are sent or an error occurs.
 func SyncPending(ctx context.Context, settings agent.Settings, db *usagedb.DB) error {
 	return syncPending(ctx, settings, db, 0)
@@ -165,10 +169,6 @@ func SyncPendingBatches(ctx context.Context, settings agent.Settings, db *usaged
 }
 
 func syncPending(ctx context.Context, settings agent.Settings, db *usagedb.DB, maxBatches int) error {
-	if _, err := db.PruneUploaded(time.Now().Add(-uploadedRetention)); err != nil {
-		return err
-	}
-
 	for sent := 0; maxBatches <= 0 || sent < maxBatches; sent++ {
 		// Claiming rather than reading marks this batch as ours, so a second
 		// uploader running at the same time takes a different one instead of
@@ -299,9 +299,7 @@ func uploadBatch(ctx context.Context, settings agent.Settings, events []usage.En
 	payload := Payload{
 		BatchID: "usage-" + time.Now().UTC().Format("20060102T150405.000000000Z"),
 		Device: DevicePayload{
-			Name:       DeviceName(settings),
-			Platform:   usage.NormalizeOS(runtime.GOOS),
-			AppVersion: buildinfo.Resolved(),
+			Name: DeviceName(settings),
 		},
 		Events: make([]Event, 0, len(events)),
 	}
@@ -334,6 +332,10 @@ func uploadBatch(ctx context.Context, settings agent.Settings, events []usage.En
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
 	req.Header.Set("User-Agent", buildinfo.UserAgent())
+	// Which machine is uploading. The server decides whose workspace a
+	// machine's events belong to, and the hostname in the body cannot answer
+	// that: it is a label the user may rename or share between two machines.
+	machineid.SetHeader(req)
 	if settings.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+settings.APIKey)
 	}
@@ -378,8 +380,9 @@ func uploadEndpoint() string {
 }
 
 // BaseURL is the Tokitoki server every subsystem talks to — usage uploads and
-// update checks alike. It is fixed at build time (config.ServerURL); nothing
-// in the environment changes it.
+// update checks alike: config.ServerURL, which is production unless the data
+// directory's config/server_url names another. Nothing in the environment
+// changes it.
 func BaseURL() string {
 	return strings.TrimRight(strings.TrimSpace(config.ServerURL), "/")
 }
@@ -400,20 +403,22 @@ func BaseURL() string {
 // exact per-event fact.
 func convertEvent(entry usage.Entry, zoneName string) Event {
 	return Event{
-		ID:                         entry.ID,
-		Provider:                   string(entry.Provider),
-		SourceType:                 entry.SourceType,
-		SourceProvider:             string(entry.Provider),
-		EventKind:                  entry.EventKind,
-		Timestamp:                  entry.Timestamp.UTC().Format(time.RFC3339Nano),
-		Timezone:                   zoneName,
-		SessionID:                  entry.SessionID,
-		Project:                    entry.Project,
-		ProjectPathHash:            hashProjectPath(entry.ProjectPath),
-		Model:                      entry.Model,
-		Language:                   usage.NormalizeLanguage(entry.Language),
+		ID:              entry.ID,
+		Provider:        string(entry.Provider),
+		SourceType:      entry.SourceType,
+		EventKind:       entry.EventKind,
+		Timestamp:       entry.Timestamp.UTC().Format(time.RFC3339Nano),
+		Timezone:        zoneName,
+		SessionID:       entry.SessionID,
+		Project:         entry.Project,
+		ProjectPathHash: hashProjectPath(entry.ProjectPath),
+		Model:           entry.Model,
+		ReasoningEffort: entry.ReasoningEffort,
+		// As queued: the queue already spells a missing language "Unknown".
+		Language:                   entry.Language,
 		OS:                         entry.OS,
 		Client:                     entry.Client,
+		ProviderVersion:            entry.ProviderVersion,
 		Entity:                     relativeEntity(entry.ProjectPath, entry.Entity),
 		EntityType:                 entry.EntityType,
 		Branch:                     entry.Branch,

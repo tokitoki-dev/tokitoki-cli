@@ -2,6 +2,7 @@ package usageupload
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,16 +14,17 @@ import (
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/config/configtest"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
-// The unstamped default is the development server: `go test` builds carry no
-// stamp, and a test that forgets to point itself at a fake must not be able to
-// reach production. See config.ServerURL.
-func TestUnstampedServerURLIsDevelopment(t *testing.T) {
-	if config.ServerURL != "http://localhost:9093" {
-		t.Fatalf("config.ServerURL = %q, want http://localhost:9093", config.ServerURL)
+// A test binary must reach no server until a test points it at a fake: the
+// default is production. See TestMain and configtest.
+func TestTestsReachNoServerByDefault(t *testing.T) {
+	if config.ServerURL != configtest.Unreachable {
+		t.Fatalf("config.ServerURL = %q, want %s", config.ServerURL, configtest.Unreachable)
 	}
 }
 
@@ -64,6 +66,10 @@ func TestUploadUsesStampedServer(t *testing.T) {
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-key" {
 			t.Fatalf("authorization header = %q, want bearer token", got)
+		}
+		// Absent on a machine with no identity, never present and empty.
+		if got, sent := r.Header.Get(machineid.Header), len(r.Header.Values(machineid.Header)) > 0; got != machineid.ID() || sent != (machineid.ID() != "") {
+			t.Fatalf("machine id header = %q (sent %v), want %q", got, sent, machineid.ID())
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(Response{
@@ -145,7 +151,8 @@ func TestSyncPendingKeepsRejectionsVisible(t *testing.T) {
 	defer server.Close()
 	pointAt(t, server.URL)
 
-	db, err := usagedb.Open(filepath.Join(t.TempDir(), "usage.db"))
+	path := filepath.Join(t.TempDir(), "usage.db")
+	db, err := usagedb.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,14 +179,20 @@ func TestSyncPendingKeepsRejectionsVisible(t *testing.T) {
 		t.Fatalf("pending = %+v, want none", pending)
 	}
 
-	// Pruning removes uploaded events and leaves rejected ones behind, so what
-	// survives says which status each event carries.
-	pruned, err := db.PruneUploaded(now.Add(24 * time.Hour))
+	// Each event carries its own outcome.
+	raw, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pruned != 1 {
-		t.Fatalf("pruned = %d, want 1 (only the accepted event is uploaded)", pruned)
+	defer raw.Close()
+	for id, want := range map[string]string{"keep-me": "uploaded", "drop-me": "rejected"} {
+		var status string
+		if err := raw.QueryRow(`SELECT status FROM usage_events WHERE id = ?`, id).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != want {
+			t.Fatalf("status of %s = %q, want %q", id, status, want)
+		}
 	}
 	// The rejected event is still queued as rejected rather than gone or retried.
 	if _, err := db.InsertEvents([]usage.Entry{
@@ -225,7 +238,7 @@ func TestDeviceNameOverridesThenShortHostname(t *testing.T) {
 // No name means no name: the server records unknown, and is never told the
 // software's name in place of the machine's.
 func TestDevicePayloadOmitsEmptyName(t *testing.T) {
-	body, err := json.Marshal(Payload{Device: DevicePayload{Platform: "macOS"}})
+	body, err := json.Marshal(Payload{Device: DevicePayload{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,5 +261,27 @@ func TestEventCarriesGitRemote(t *testing.T) {
 		if got := strings.Contains(string(body), `"git_remote"`); got != (want != "") || !strings.Contains(string(body), want) {
 			t.Fatalf("event = %s, want %s", body, want)
 		}
+	}
+}
+
+func TestEventCarriesEffortBesideTheModel(t *testing.T) {
+	body, err := json.Marshal(convertEvent(usage.Entry{ID: "e", Model: "claude-sonnet-5-5-low", ReasoningEffort: "low"}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(body, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent["model"] != "claude-sonnet-5-5-low" || sent["reasoning_effort"] != "low" {
+		t.Errorf("sent model %v and effort %v; the name goes as recorded, the level beside it", sent["model"], sent["reasoning_effort"])
+	}
+
+	body, err = json.Marshal(convertEvent(usage.Entry{ID: "e", Model: "gpt-6.2-sol"}, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "reasoning_effort") {
+		t.Errorf("an event with no level sent one: %s", body)
 	}
 }

@@ -23,20 +23,16 @@ DATA_DIR_VAR := github.com/tokitoki-dev/tokitoki-cli/internal/config.DataDirName
 DATA_DIR ?= .tokitoki-dev
 override RELEASE_DATA_DIR := .tokitoki
 
-# The server a build reports to, under the same rule as DATA_DIR: a local
-# build gets the local development server and can never reach production by
-# omission; only the release targets stamp the production address. It is a
-# build parameter, not an environment variable — the binary reads nothing
-# from the environment to decide this, so every front-end that launches it
-# (the desktop app, the editor plugins, a service unit) reaches the same
-# server whether or not it thought to pass one along. `tokitoki server-url`
-# prints what a binary was built with.
-SERVER_URL_VAR := github.com/tokitoki-dev/tokitoki-cli/internal/config.ServerURL
-SERVER_URL ?= http://localhost:9093
-override RELEASE_SERVER_URL := https://tokitoki.dev
+# The server is not a build parameter. Every binary reports to
+# https://tokitoki.dev unless its data directory holds config/server_url, so a
+# development install points itself at a local server with
+#
+#   echo http://localhost:9093 > ~/.tokitoki-dev/config/server_url
+#
+# `tokitoki server-url` prints where a binary reports.
 
-STAMPS := -X $(VERSION_VAR)=$(VERSION) -X $(DATA_DIR_VAR)=$(DATA_DIR) -X $(SERVER_URL_VAR)=$(SERVER_URL)
-RELEASE_STAMPS := -X $(VERSION_VAR)=$(VERSION) -X $(DATA_DIR_VAR)=$(RELEASE_DATA_DIR) -X $(SERVER_URL_VAR)=$(RELEASE_SERVER_URL)
+STAMPS := -X $(VERSION_VAR)=$(VERSION) -X $(DATA_DIR_VAR)=$(DATA_DIR)
+RELEASE_STAMPS := -X $(VERSION_VAR)=$(VERSION) -X $(DATA_DIR_VAR)=$(RELEASE_DATA_DIR)
 
 LDFLAGS := -ldflags "$(STAMPS)"
 
@@ -55,9 +51,8 @@ PROVIDER_DIRS ?= claude=$(HOME)/.claude codex=$(HOME)/.codex copilot=$(HOME)/.co
 .PHONY: run test race build build-installed data-dir server-url agent-binary linux-amd64 tidy cross
 
 # `make` is the quickest local integration check: build the CLI then run its
-# complete scan-and-upload operation against SERVER_URL (the local development
-# server unless overridden). Pass PROVIDER_DIRS to choose which data
-# directories to scan.
+# complete scan-and-upload operation against the server `tokitoki server-url`
+# names. Pass PROVIDER_DIRS to choose which data directories to scan.
 run: build
 	./bin/$(APP) $(foreach dir,$(PROVIDER_DIRS),--provider-dir $(dir))
 
@@ -71,10 +66,9 @@ build:
 	mkdir -p bin
 	go build $(LDFLAGS) -o bin/$(APP) $(PKG)
 
-# A local build that owns the installed binary's directory and reports to the
-# installed binary's server, for reproducing a problem against real state.
-# Deliberately a separate target you ask for by name: no ordinary build reads
-# that state or reaches that server.
+# A local build that owns the installed binary's directory, for reproducing a
+# problem against real state. Deliberately a separate target you ask for by
+# name: no ordinary build reads that state.
 build-installed:
 	mkdir -p bin
 	go build -ldflags "$(RELEASE_STAMPS)" -o bin/$(APP) $(PKG)
@@ -85,14 +79,14 @@ data-dir: build
 	./bin/$(APP) data-dir
 
 # Likewise for the server: the binary says where it reports, so nobody has to
-# infer it from build flags.
+# infer it from the files in its data directory.
 server-url: build
 	./bin/$(APP) server-url
 
 # One cross-compiled binary for a bundling front-end (the VS Code extension
 # builds all six this way). GOOS, GOARCH and OUTPUT say what to produce;
-# VERSION, DATA_DIR and SERVER_URL say what it is, and default here exactly as
-# they do for any other local build — which is the reason this target exists rather than
+# VERSION and DATA_DIR say what it is, and default here exactly as they do for
+# any other local build — which is the reason this target exists rather than
 # each front-end writing its own `go build` line and having to remember the
 # stamps. Release VSIXes do not come through here at all: they bundle the
 # published release binaries.

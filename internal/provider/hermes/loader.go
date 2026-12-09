@@ -11,26 +11,35 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 )
 
-func loadEntries(paths []string) ([]usage.Entry, error) {
+func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	dbPaths := agentdb.SqliteDBPaths(paths, "state.db", nil)
 	entries := make([]usage.Entry, 0)
 	for _, dbPath := range dbPaths {
+		// Every row is a session's running total, so there is no reading
+		// part of the table — but a database nobody wrote to has no total
+		// that moved.
+		if !agentdb.SQLiteChanged(dbPath, filter) {
+			continue
+		}
 		dbEntries, err := loadDatabase(dbPath)
 		if err != nil {
-			return nil, err
+			skipped.Add(dbPath, err)
+			continue
 		}
 		entries = append(entries, dbEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func loadDatabase(path string) ([]usage.Entry, error) {
-	db, err := agentdb.OpenSQLite(path)
+	handle, err := agentdb.OpenSQLite(path)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer handle.Close()
+	db := handle.DB
 
 	rows, err := db.Query(`
 		SELECT id, model, billing_provider, started_at, message_count, input_tokens,

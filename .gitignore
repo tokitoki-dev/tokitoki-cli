@@ -14,3 +14,11 @@ tmp/
 ccusage/
 /tokitoki
 *.profraw
+
+# Kept locally, never committed: Claude Code skills and session state, and
+# notes, docs and tools for the maintainer's own use.
+/.claude/
+/docs/
+/TODO.md
+/RELEASING.md
+/scripts/

@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
 )
 
 // Error is reserved for an install that is broken and that only this machine
@@ -24,7 +24,7 @@ func TestFailureLevelKeepsErrorForLocalFaults(t *testing.T) {
 	status := &usageupload.StatusError{Code: 401, Status: "401 Unauthorized"}
 
 	warnings := map[string]error{
-		"no api key":           agentlib.ErrMissingAPIKey,
+		"no api key":           client.ErrMissingAPIKey,
 		"network down":         transport,
 		"server said 401":      status,
 		"server said 500":      &usageupload.StatusError{Code: 500, Status: "500 Internal Server Error"},
@@ -80,6 +80,38 @@ func TestRunLeavesARecordThatNeverHoldsTheKey(t *testing.T) {
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log is missing %s:\n%s", want, log)
+		}
+	}
+}
+
+// A status bar asks for the key and the project many times a minute. Those
+// runs succeed, say nothing new, and were most of the log.
+func TestLocalLookupsThatSucceedLeaveNoRecord(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TOKITOKI_NO_TELEMETRY", "1")
+
+	if code := run([]string{"set", "key", "tokitoki_key"}); code != 0 {
+		t.Fatalf("set key exited %d", code)
+	}
+	if code := run([]string{"get", "key"}); code != 0 {
+		t.Fatalf("get key exited %d", code)
+	}
+	if code := run([]string{"project", "--project-folder", home}); code != 0 {
+		t.Fatalf("project exited %d", code)
+	}
+	if code := run([]string{"data-dir"}); code != 0 {
+		t.Fatalf("data-dir exited %d", code)
+	}
+
+	raw, err := os.ReadFile(store.LogPath(home+"/"+config.DataDirName, store.LogFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, quiet := range []string{`"cmd":"get"`, `"cmd":"project"`, `"cmd":"data-dir"`} {
+		if strings.Contains(string(raw), quiet) {
+			t.Errorf("log holds %s for a lookup that succeeded:\n%s", quiet, raw)
 		}
 	}
 }

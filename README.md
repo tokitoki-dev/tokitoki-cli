@@ -64,11 +64,31 @@ Options:
 
 Set `TOKITOKI_NO_TELEMETRY=1` to disable the anonymous install ping.
 
-Every run is recorded in `~/.tokitoki/log/tokitoki.log` — JSON lines, rotated
-at 5 MB with three backups kept. When a sync misbehaves, that file is the
-first thing to look at: each run logs when it started and finished, what the
-scan found, what each upload batch returned, and any failure at the level it
-deserves.
+Every run that does work is recorded in `~/.tokitoki/log/tokitoki.log` — JSON
+lines, rotated at 5 MB with one backup kept. When a sync misbehaves, that file
+is the first thing to look at: each run logs when it started and finished,
+what the scan found, what each upload batch returned, and any failure at the
+level it deserves. Local lookups (`get`, `project`, `data-dir`, `server-url`)
+are recorded only when they fail.
+
+Everything Tokitoki keeps is under `~/.tokitoki`, and nothing else is:
+
+```text
+bin/tokitoki              the CLI every Tokitoki client shares
+config/api_key            your API key
+config/hostname           only if you set one
+data/tokitoki.db          events, the upload queue, and what is remembered between runs
+log/tokitoki.log          the run log, and one rotated backup
+log/crash.log             a crash's trace, until the next run moves it into the log
+state/tokitoki.lock       held while scanning
+state/upgrade.lock        held while updating
+state/upload-disabled     only while uploads are switched off
+```
+
+Events are kept for 90 days from when they happened, which is also the longest
+window `tokitoki stats` reports. Once a day a sync drops older ones that have
+been sent, returns the space to the disk, and removes files an older version
+left behind. Events not yet sent are never dropped.
 
 The log's `ERROR` lines — and only those — are forwarded to your Tokitoki
 server, so that an install which has stopped uploading can say why. `ERROR`
@@ -94,8 +114,9 @@ unit is installed. macOS and Windows use launchd and Windows services.
 
 ## Supported tools
 
-Claude Code, Codex, GitHub Copilot, Gemini CLI, Kimi, Qwen, OpenClaw, Pi,
-Amp, Droid, Kilo, Hermes, Codebuff, OpenCode, Goose, WorkBuddy. Default directories are
+Claude Code (including the Code sessions the Claude desktop app runs on
+your computer), Codex, GitHub Copilot, Gemini CLI, Kimi, Qwen, OpenClaw, Pi,
+Amp, Droid, Kilo, Hermes, Codebuff, OpenCode, Goose, WorkBuddy, Antigravity, Cursor (Grok Build). Default directories are
 scanned automatically; use `--provider-dir` to add or override one.
 
 ## Project names
@@ -135,11 +156,17 @@ bundle this CLI. The overview lives at
 
 ## Development
 
-Work on `dev`; releases are tagged from `main`. See
-[RELEASING.md](RELEASING.md).
+Work on `dev`; releases are tagged from `main`.
 
-Local builds report to `http://localhost:9093` and keep state in
-`~/.tokitoki-dev`; check with `tokitoki server-url` and `tokitoki data-dir`.
+Every build reports to `https://tokitoki.dev` unless its data directory holds
+`config/server_url`, a file with one URL in it. Local builds keep state in
+`~/.tokitoki-dev`, so point them at a development server with:
+
+```sh
+echo http://localhost:9093 > ~/.tokitoki-dev/config/server_url
+```
+
+Check with `tokitoki server-url` and `tokitoki data-dir`.
 
 ## License
 

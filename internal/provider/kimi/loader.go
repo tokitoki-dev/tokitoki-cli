@@ -24,6 +24,7 @@ func wireFiles(paths []string) []string {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := agentdata.FilterFiles(wireFiles(paths), filter)
 
 	entries := make([]usage.Entry, 0)
@@ -31,7 +32,8 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	for _, file := range files {
 		fileEntries, _, err := parseWireFileFrom(file, 0)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			if seen[entry.ID] {
@@ -42,7 +44,7 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		}
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func isWireFile(path string) bool {

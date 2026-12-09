@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tokitoki-dev/tokitoki-cli/pkg/agentlib"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/client"
 )
 
 func TestSystemdUnitTextsDefaultDirsStayUnbaked(t *testing.T) {
 	flags := workerFlags{
-		providerDirs: agentlib.DefaultProviderDirs(),
+		providerDirs: client.DefaultProviderDirs(),
 		explicitDirs: false,
 		interval:     5 * time.Minute,
 	}
@@ -40,7 +40,7 @@ func TestSystemdUnitTextsDefaultDirsStayUnbaked(t *testing.T) {
 func TestSystemdUnitTextsExplicitDirsAndSystemUser(t *testing.T) {
 	t.Setenv("SUDO_USER", "deploy")
 	flags := workerFlags{
-		providerDirs: map[agentlib.Provider][]string{
+		providerDirs: map[client.Provider][]string{
 			"claude": {"/srv/agent data/claude"},
 		},
 		explicitDirs: true,
@@ -63,7 +63,7 @@ func TestSystemdUnitTextsExplicitDirsAndSystemUser(t *testing.T) {
 
 func TestPlatformServiceRejectsUnknownActionBeforeTouchingSystemd(t *testing.T) {
 	flags := workerFlags{
-		providerDirs: agentlib.DefaultProviderDirs(),
+		providerDirs: client.DefaultProviderDirs(),
 		interval:     time.Minute,
 	}
 	if code := platformService("bogus", flags, true); code != 2 {

@@ -1,8 +1,10 @@
-// Package agentlib exposes Tokitoki's local usage sync engine for native
-// front-ends.
-package agentlib
+// Package client is the core of the tokitoki command: its settings, scanning
+// agent logs into the local database, uploading what is queued, heartbeats,
+// and the questions it asks the server.
+package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,11 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/agent"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/agentdb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/cli"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/config"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/deviceauth"
@@ -27,6 +31,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagescan"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageupload"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 )
 
 const (
@@ -89,6 +94,15 @@ const (
 
 	// ProviderWorkbuddy identifies WorkBuddy usage files.
 	ProviderWorkbuddy Provider = "workbuddy"
+
+	// ProviderAntigravity identifies Google Antigravity conversations: the
+	// desktop app, the IDE and the CLI.
+	ProviderAntigravity Provider = "antigravity"
+
+	// ProviderCursor identifies the Cursor desktop app's conversations. The
+	// app is sold as Grok Build since late 2026 and keeps its data where
+	// Cursor did.
+	ProviderCursor Provider = "cursor"
 )
 
 var (
@@ -124,10 +138,37 @@ type SyncOptions struct {
 	ProviderDirs map[Provider][]string
 }
 
-// Heartbeat describes one IDE activity sample.
+// Heartbeat describes one activity sample: an editor working on a file
+// (SourceType ide, the default) or an app in front (SourceType app).
 type Heartbeat struct {
-	Entity    string
+	// SourceType is usage.SourceTypeIDE — the default, and all an editor
+	// plugin ever sends — or usage.SourceTypeApp.
+	SourceType string
+	// Provider is what produced the heartbeat and Client the name a person
+	// sees: an editor's id and display name, or an app's bundle id and name.
+	// Editor sets both at once, which is what every editor plugin sends;
+	// Provider or Client, when given, wins over it.
+	Provider string
+	Client   string
+	Editor   string
+	// Category is what the time went to: an editor's activity (coding when
+	// empty, debugging, …), or the category an app declares for itself
+	// (LSApplicationCategoryType), reported as is.
+	Category string
+	// Plugin is who reported the heartbeat, after what it came from:
+	// "<host>/<host version> <plugin>/<plugin version>" — "Visual Studio
+	// Code/1.105.0 tokitoki-vscode/0.4.2", "Slack/4.41.105
+	// tokitoki-macos/0.1.9". The host's version becomes the event's
+	// ProviderVersion; a string shaped otherwise gives none.
+	Plugin    string
 	Timestamp time.Time
+
+	// The rest describe a file, and only an editor heartbeat has one. An app
+	// heartbeat leaves them empty: what is open inside an app takes a
+	// permission its client does not ask for.
+
+	// Entity is the file; required for an editor heartbeat.
+	Entity string
 	// ProjectPath is the editor's root folder. SendHeartbeat files the event
 	// under the project internal/project decides from it and Entity — the
 	// same one AI agents working there are filed under.
@@ -140,9 +181,6 @@ type Heartbeat struct {
 	Project        string
 	Language       string
 	Branch         string
-	Editor         string
-	Plugin         string
-	Category       string
 	IsWrite        bool
 	LineNumber     int
 	CursorPosition int
@@ -290,16 +328,24 @@ func (c *Client) Today(ctx context.Context, project string) (statusbar.Report, e
 		ctx = context.Background()
 	}
 	report, err := statusbar.Fetch(ctx, usageupload.BaseURL(), apiKey, project)
+	if errors.Is(err, statusbar.ErrUnauthorized) {
+		return statusbar.Report{}, err
+	}
+	// The cache is a convenience on both sides of this: a database that will
+	// not open costs the fallback, never the answer the server just gave.
+	usageDB, dbErr := usagedb.Open(store.UsageDBPath(c.dataDir))
+	if dbErr != nil {
+		c.logger.Warn("today: cache unavailable", "error", dbErr)
+		return report, err
+	}
+	defer usageDB.Close()
 	if err == nil {
-		if saveErr := statusbar.Save(c.dataDir, report); saveErr != nil {
+		if saveErr := statusbar.Save(usageDB, report); saveErr != nil {
 			c.logger.Warn("today: cache not written", "error", saveErr)
 		}
 		return report, nil
 	}
-	if errors.Is(err, statusbar.ErrUnauthorized) {
-		return statusbar.Report{}, err
-	}
-	if cached, ok := statusbar.Load(c.dataDir, project); ok {
+	if cached, ok := statusbar.Load(usageDB, project); ok {
 		c.logger.Warn("today: serving cached figure", "error", err)
 		return cached, nil
 	}
@@ -390,11 +436,21 @@ func (c *Client) Sync(ctx context.Context, options SyncOptions) error {
 		Out:          io.Discard,
 	}
 
+	ingest := func() error {
+		err := app.Ingest()
+		c.housekeep(usageDB)
+		return err
+	}
+
 	// Without a key there is nothing to drain into, so the scan runs alone and
-	// its events wait in the queue for a run that has one.
+	// its events wait in the queue for a run that has one. Uploads switched
+	// off are the same: queued, not sent, until they are switched back on.
 	if settings.APIKey == "" {
 		c.logger.Debug("skip upload; API key is not configured")
-		return c.withDataLock(app.Ingest)
+		return c.withDataLock(ingest)
+	}
+	if c.uploadDisabled() {
+		return c.withDataLock(ingest)
 	}
 
 	scanDone := make(chan struct{})
@@ -408,7 +464,7 @@ func (c *Client) Sync(ctx context.Context, options SyncOptions) error {
 		// Ingestion mutates shared local state and runs under the data lock;
 		// the drain talks to the network and holds no lock, so a slow upload
 		// never makes another process's ingestion wait.
-		scanErr = c.withDataLock(app.Ingest)
+		scanErr = c.withDataLock(ingest)
 	}()
 
 	go func() {
@@ -501,6 +557,9 @@ func (c *Client) Upload(ctx context.Context) error {
 		c.logger.Debug("skip upload; API key is not configured")
 		return nil
 	}
+	if c.uploadDisabled() {
+		return nil
+	}
 
 	usageDB, err := usagedb.Open(store.UsageDBPath(c.dataDir))
 	if err != nil {
@@ -534,22 +593,139 @@ func (c *Client) Scan(options SyncOptions) error {
 		ProviderDirs: providerDirs,
 		Out:          io.Discard,
 	}
-	return c.withDataLock(app.Ingest)
+	return c.withDataLock(func() error {
+		err := app.Ingest()
+		c.housekeep(usageDB)
+		return err
+	})
 }
 
-// SendHeartbeat persists an IDE activity event before attempting upload. If
-// the network is unavailable the event stays queued in the shared local
+const (
+	housekeepKey      = "housekeep"
+	housekeepInterval = 24 * time.Hour
+)
+
+// staleSnapshotAge is how old a database copy in the temporary directory must
+// be to count as abandoned. A scan holds one for seconds; an hour leaves room
+// for a development build, with a data lock of its own, reading one now.
+const staleSnapshotAge = time.Hour
+
+// housekeep keeps the data directory from growing without bound: once a day
+// it drops events older than the retention period, gives the space they held
+// back to the disk, and removes files an older binary left behind, and the
+// database copies a killed scan left in the temporary directory. It rides
+// on the scan because every front-end runs one, and under the scan's data
+// lock so no other process is ingesting meanwhile.
+//
+// Nothing here can fail a sync. A step that fails is logged and tried again
+// tomorrow — a file held open on Windows, a database another process is
+// writing to this second.
+func (c *Client) housekeep(usageDB *usagedb.DB) {
+	due, err := usageDB.Due(housekeepKey, housekeepInterval)
+	if err != nil || !due {
+		return
+	}
+	pruned, err := usageDB.Prune(time.Now().Add(-usagedb.Retention))
+	if err != nil {
+		c.logger.Warn("housekeeping: prune failed", "error", err)
+	}
+	compacted, err := usageDB.Compact()
+	if err != nil {
+		c.logger.Warn("housekeeping: compact failed", "error", err)
+	}
+	store.RemoveLegacyFiles(c.dataDir)
+	agentdb.RemoveStaleSnapshots(staleSnapshotAge)
+	c.logger.Info("housekeeping finished", "pruned", pruned, "compacted", compacted)
+}
+
+// SendHeartbeat queues one activity sample, editor or app, and attempts upload.
+// If the network is unavailable the event stays queued in the shared local
 // database and a later heartbeat or normal sync retries it with backoff.
+//
+// One heartbeat, one key: hash(source type, provider, entity, time, write).
+// An app heartbeat has no entity and never writes, so its key is the same
+// formula with those two empty, not a second formula.
 func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
-	if strings.TrimSpace(heartbeat.Entity) == "" {
-		return errors.New("heartbeat entity is required")
-	}
-	if strings.TrimSpace(heartbeat.Editor) == "" {
-		return errors.New("heartbeat editor is required")
-	}
+	sourceType := cmp.Or(strings.TrimSpace(heartbeat.SourceType), usage.SourceTypeIDE)
+	provider := cmp.Or(strings.TrimSpace(heartbeat.Provider), strings.TrimSpace(heartbeat.Editor))
 	if heartbeat.Timestamp.IsZero() {
 		heartbeat.Timestamp = time.Now().UTC()
 	}
+	timestamp := heartbeat.Timestamp.UTC()
+
+	entry := usage.Entry{
+		SourceType: sourceType,
+		EventKind:  usage.EventKindHeartbeat,
+		Timestamp:  timestamp,
+		Date:       timestamp.Format("2006-01-02"),
+		OS:         usage.NormalizeOS(runtime.GOOS),
+		Client:     cmp.Or(strings.TrimSpace(heartbeat.Client), strings.TrimSpace(heartbeat.Editor)),
+		Category:   strings.TrimSpace(heartbeat.Category),
+		Raw:        map[string]any{"plugin": strings.TrimSpace(heartbeat.Plugin)},
+		// The editor's or the app's own version, never the reporter's.
+		ProviderVersion: hostVersion(heartbeat.Plugin),
+	}
+	switch sourceType {
+	case usage.SourceTypeIDE:
+		if strings.TrimSpace(heartbeat.Entity) == "" {
+			return errors.New("heartbeat entity is required")
+		}
+		if provider == "" {
+			return errors.New("heartbeat editor is required")
+		}
+		// An editor arrives spelled the way its host spells itself; lower
+		// case here, and the server's slug merges the rest.
+		entry.Provider = usage.Provider(strings.ToLower(provider))
+		c.describeFile(&entry, heartbeat)
+	case usage.SourceTypeApp:
+		if provider == "" {
+			return errors.New("app heartbeat provider is required")
+		}
+		// A bundle id is already one spelling per app, chosen by its
+		// developer: kept as sent, case included.
+		entry.Provider = usage.Provider(provider)
+		if provider == usage.AnonymousAppProvider {
+			forgetTheApp(&entry)
+		}
+		// No project: nothing read without a permission says which project
+		// an app was used for, and a guess would only inflate project time.
+	default:
+		return fmt.Errorf("heartbeat source type %q is neither ide nor app", sourceType)
+	}
+
+	// From the event as recorded, never from a flag it does not keep: an
+	// app has no write flag, so --write cannot make two of its heartbeats
+	// differ in id and nothing else. An editor's is the flag as passed.
+	entry.ID = usage.StableID(
+		entry.SourceType,
+		string(entry.Provider),
+		entry.Entity,
+		timestamp.Format(time.RFC3339Nano),
+		fmt.Sprintf("%t", entry.IsWrite != nil && *entry.IsWrite),
+	)
+	return c.enqueue(ctx, entry)
+}
+
+// forgetTheApp keeps an anonymous app heartbeat anonymous whatever its client
+// sent along: no name, no category, no version, and of the plugin string only
+// the reporter — the app half would name the app.
+func forgetTheApp(entry *usage.Entry) {
+	entry.Client = ""
+	entry.Category = ""
+	entry.ProviderVersion = ""
+	reporter := ""
+	plugin, _ := entry.Raw["plugin"].(string)
+	if fields := strings.Fields(plugin); len(fields) > 0 {
+		reporter = fields[len(fields)-1]
+	}
+	entry.Raw = map[string]any{"plugin": reporter}
+}
+
+// describeFile fills in what an editor heartbeat knows by being about a file:
+// the project and branch it belongs to — decided the way they are for AI
+// agents working in the same folder — its language, the cursor, and the lines
+// typed since the last heartbeat.
+func (c *Client) describeFile(entry *usage.Entry, heartbeat Heartbeat) {
 	// An identity file that cannot be read is skipped and must not cost the
 	// heartbeat itself.
 	resolved, err := project.Resolve(project.Input{
@@ -561,53 +737,37 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 	if err != nil {
 		c.logger.Warn("project identity file ignored", "error", err)
 	}
-	heartbeat.Project = resolved.Project
-	heartbeat.ProjectPath = resolved.ProjectPath
-	heartbeat.Branch = resolved.Branches.At(heartbeat.Timestamp)
-	if strings.TrimSpace(heartbeat.Language) == "" {
-		heartbeat.Language = langdetect.FromPath(heartbeat.Entity)
+	language := heartbeat.Language
+	if strings.TrimSpace(language) == "" {
+		language = langdetect.FromPath(heartbeat.Entity)
 	}
-	if strings.TrimSpace(heartbeat.Category) == "" {
-		heartbeat.Category = "coding"
-	}
-	if ctx == nil {
-		ctx = context.Background()
+	if entry.Category == "" {
+		entry.Category = "coding"
 	}
 
 	isWrite := heartbeat.IsWrite
-	entry := usage.Entry{
-		Provider:     usage.Provider(strings.ToLower(strings.TrimSpace(heartbeat.Editor))),
-		SourceType:   "ide",
-		EventKind:    usage.EventKindHeartbeat,
-		Timestamp:    heartbeat.Timestamp.UTC(),
-		Date:         heartbeat.Timestamp.UTC().Format("2006-01-02"),
-		Project:      strings.TrimSpace(heartbeat.Project),
-		ProjectPath:  strings.TrimSpace(heartbeat.ProjectPath),
-		Language:     usage.NormalizeLanguage(heartbeat.Language),
-		OS:           usage.NormalizeOS(runtime.GOOS),
-		Client:       strings.TrimSpace(heartbeat.Editor),
-		Entity:       strings.TrimSpace(heartbeat.Entity),
-		EntityType:   "file",
-		Branch:       strings.TrimSpace(heartbeat.Branch),
-		GitRemote:    resolved.GitRemote,
-		Category:     strings.TrimSpace(heartbeat.Category),
-		IsWrite:      &isWrite,
-		LinesAdded:   uint64(max(heartbeat.LinesAdded, 0)),
-		LinesRemoved: uint64(max(heartbeat.LinesRemoved, 0)),
-		Raw: map[string]any{
-			"plugin":          strings.TrimSpace(heartbeat.Plugin),
-			"line_number":     heartbeat.LineNumber,
-			"cursor_position": heartbeat.CursorPosition,
-			"lines_in_file":   heartbeat.LinesInFile,
-		},
+	entry.Entity = strings.TrimSpace(heartbeat.Entity)
+	entry.EntityType = "file"
+	entry.Project = strings.TrimSpace(resolved.Project)
+	entry.ProjectPath = strings.TrimSpace(resolved.ProjectPath)
+	entry.Branch = strings.TrimSpace(resolved.Branches.At(heartbeat.Timestamp))
+	entry.GitRemote = resolved.GitRemote
+	entry.Language = usage.NormalizeLanguage(language)
+	entry.IsWrite = &isWrite
+	entry.LinesAdded = uint64(max(heartbeat.LinesAdded, 0))
+	entry.LinesRemoved = uint64(max(heartbeat.LinesRemoved, 0))
+	entry.Raw["line_number"] = heartbeat.LineNumber
+	entry.Raw["cursor_position"] = heartbeat.CursorPosition
+	entry.Raw["lines_in_file"] = heartbeat.LinesInFile
+}
+
+// enqueue persists one event and then drains the queue. The network being
+// unavailable leaves the event queued in the shared local database, and a
+// later heartbeat or normal sync retries it with backoff.
+func (c *Client) enqueue(ctx context.Context, entry usage.Entry) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	entry.ID = usage.StableID(
-		entry.SourceType,
-		string(entry.Provider),
-		entry.Entity,
-		entry.Timestamp.Format(time.RFC3339Nano),
-		fmt.Sprintf("%t", heartbeat.IsWrite),
-	)
 
 	usageDB, err := usagedb.Open(store.UsageDBPath(c.dataDir))
 	if err != nil {
@@ -642,8 +802,43 @@ func (c *Client) SendHeartbeat(ctx context.Context, heartbeat Heartbeat) error {
 		c.logger.Debug("skip upload; API key is not configured")
 		return nil
 	}
+	if c.uploadDisabled() {
+		return nil
+	}
+	// An app heartbeat comes every minute for as long as someone is at the
+	// computer. Uploading each would be a request and a server-side batch a
+	// minute for an event that is only ever read in totals, so app heartbeats
+	// set off an upload at most every AppUploadInterval; what they queue in
+	// between goes with that one, or with whatever sync or editor heartbeat
+	// comes first. The policy is the CLI's, so every front-end that reports
+	// apps gets it without knowing it exists. When the throttle cannot be
+	// read, the upload goes ahead: late is worse than one request too many.
+	if entry.SourceType == usage.SourceTypeApp {
+		due, err := usageDB.Due(usagedb.MetaAppUpload, AppUploadInterval)
+		if err != nil {
+			c.logger.Warn("app upload throttle unreadable; uploading", "error", err)
+		} else if !due {
+			return nil
+		}
+	}
 	return usageupload.SyncPending(ctx, settings, usageDB)
 }
+
+// uploadDisabled reports whether the user has switched uploads off
+// (`tokitoki upload disable`). Every path that sends events asks it here,
+// where the sending happens, rather than leaving it to each command: a
+// heartbeat drains the whole queue, so one caller that forgot would send
+// everything collected while uploads were meant to be off.
+func (c *Client) uploadDisabled() bool {
+	if store.UploadDisabled(c.dataDir) {
+		c.logger.Debug("skip upload; uploads are switched off")
+		return true
+	}
+	return false
+}
+
+// AppUploadInterval is the most often app heartbeats set off an upload.
+const AppUploadInterval = 5 * time.Minute
 
 func normalizeProviderDirs(raw map[Provider][]string) map[usage.Provider][]string {
 	providerDirs := make(map[usage.Provider][]string, len(raw))
@@ -654,7 +849,95 @@ func normalizeProviderDirs(raw map[Provider][]string) map[usage.Provider][]strin
 			}
 		}
 	}
+	addWSLDirs(providerDirs, wslHomes())
 	return providerDirs
+}
+
+// wslHomes finds the WSL homes to scan; a variable so tests can stand in.
+//
+// Off unless TOKITOKI_WSL=on. Reading a distribution from Windows stores its
+// events under Windows paths, and some providers hash the source path into
+// the event id — so the same events read later by a Tokitoki inside the
+// distribution would upload a second time. Until how WSL is covered is
+// settled, nothing is read from it by default, so no such id ever reaches the
+// server; the switch is there to keep developing and testing it.
+var wslHomes = func() []wsl.Home {
+	if !wslEnabled() {
+		return nil
+	}
+	var homes []wsl.Home
+	for _, home := range wsl.Homes(context.Background()) {
+		if !hasOwnTokitoki(home.Path, time.Now()) {
+			homes = append(homes, home)
+		}
+	}
+	return homes
+}
+
+// wslEnabled reports whether WSL homes are scanned: only when TOKITOKI_WSL
+// is "on".
+func wslEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("TOKITOKI_WSL")), "on")
+}
+
+// ownInstallFresh is how recently a WSL home's own Tokitoki must have written
+// its database to count as running. Every scan it runs writes there at least
+// once a day (housekeep), so three days is a stopped install, not a quiet one.
+const ownInstallFresh = 72 * time.Hour
+
+// hasOwnTokitoki reports whether a home runs a Tokitoki of its own: one with
+// an API key that has scanned lately. Its data is then that install's to
+// upload — it reads the Linux paths natively and reports from Linux — and
+// scanning it from Windows too would only send every event twice for the
+// server to drop. An install that is signed out or has stopped running owns
+// nothing, and Windows goes on scanning the home.
+//
+// Only file sizes and times are looked at; the key itself is never read.
+func hasOwnTokitoki(home string, now time.Time) bool {
+	dataDir := filepath.Join(home, config.DataDirName)
+	key, err := os.Stat(filepath.Join(dataDir, "config", "api_key"))
+	if err != nil || key.Size() == 0 {
+		return false
+	}
+	// A write may still sit in the write-ahead log, the main file's time
+	// moving only when the log is folded back in.
+	for _, path := range []string{store.UsageDBPath(dataDir), store.UsageDBPath(dataDir) + "-wal"} {
+		if info, err := os.Stat(path); err == nil && now.Sub(info.ModTime()) < ownInstallFresh {
+			return true
+		}
+	}
+	return false
+}
+
+// addWSLDirs adds, for every provider being scanned, where that provider
+// keeps its data in each WSL home: agents run inside WSL write there, out of
+// reach of the directories Windows itself has. It is added to whatever dirs
+// were given, defaults or the ones a front-end passed, since those name this
+// machine's directories and never the distributions'.
+//
+// Only Linux's own layout is used: macOS's Library and Windows' AppData do not
+// exist inside a distribution, and looking for them there costs a round trip
+// to the VM each.
+func addWSLDirs(providerDirs map[usage.Provider][]string, homes []wsl.Home) {
+	for _, home := range homes {
+		inside := homeProviderDirs(home.Path)
+		for provider := range providerDirs {
+			for _, dir := range inside[Provider(provider)] {
+				if linuxLayout(home.Path, dir) && !slices.Contains(providerDirs[provider], dir) {
+					providerDirs[provider] = append(providerDirs[provider], dir)
+				}
+			}
+		}
+	}
+}
+
+func linuxLayout(home, dir string) bool {
+	rel, err := filepath.Rel(home, dir)
+	if err != nil {
+		return false
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	return first != "Library" && first != "AppData"
 }
 
 func (c *Client) withDataLock(fn func() error) error {
@@ -684,10 +967,88 @@ func DefaultProviderDirs() map[Provider][]string {
 	if err != nil {
 		return nil
 	}
+	dirs := homeProviderDirs(home)
+	// Where a tool's own setting moves its data, the setting is followed as
+	// well as the default: a directory that does not exist is skipped, and one
+	// the tool used before the setting was made still holds its history.
+	//
+	// Claude Code reads CLAUDE_CONFIG_DIR, a comma-separated list, and honours
+	// XDG_CONFIG_HOME; Codex reads CODEX_HOME; the Copilot CLI COPILOT_HOME.
+	for _, dir := range strings.Split(os.Getenv("CLAUDE_CONFIG_DIR"), ",") {
+		addDir(dirs, ProviderClaude, dir)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); filepath.IsAbs(xdg) {
+		addDir(dirs, ProviderClaude, filepath.Join(xdg, "claude"))
+	}
+	addDir(dirs, ProviderCodex, os.Getenv("CODEX_HOME"))
+	addDir(dirs, ProviderCopilot, os.Getenv("COPILOT_HOME"))
+	addDir(dirs, ProviderHermes, os.Getenv("HERMES_HOME"))
+	addDir(dirs, ProviderCodebuff, os.Getenv("CODEBUFF_DATA_DIR"))
+	// OpenCode, Kilo and Goose keep their data under the XDG data home on
+	// every platform, so a set XDG_DATA_HOME moves it on each.
+	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); filepath.IsAbs(xdg) {
+		addDir(dirs, ProviderOpenCode, filepath.Join(xdg, "opencode"))
+		addDir(dirs, ProviderKilo, filepath.Join(xdg, "kilo"))
+		addDir(dirs, ProviderGoose, filepath.Join(xdg, "goose", "sessions", "sessions.db"))
+	}
+	// GOOSE_PATH_ROOT moves all of Goose's directories under one root.
+	if root := strings.TrimSpace(os.Getenv("GOOSE_PATH_ROOT")); filepath.IsAbs(root) {
+		addDir(dirs, ProviderGoose, filepath.Join(root, "data", "sessions", "sessions.db"))
+	}
+	return dirs
+}
+
+func addDir(dirs map[Provider][]string, provider Provider, dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	dir = filepath.Clean(dir)
+	if !slices.Contains(dirs[provider], dir) {
+		dirs[provider] = append(dirs[provider], dir)
+	}
+}
+
+// ScanDirs lists the directories a scan with the default settings reads on
+// this machine, WSL homes included, keeping only those that exist. It is what
+// a front-end watches to sync soon after an agent writes: the directories are
+// this binary's to decide, and a front-end that kept its own list would drift
+// from it with every agent added.
+func ScanDirs() []string {
+	seen := make(map[string]bool)
+	var dirs []string
+	for _, providerDirs := range normalizeProviderDirs(DefaultProviderDirs()) {
+		for _, dir := range providerDirs {
+			if seen[dir] {
+				continue
+			}
+			seen[dir] = true
+			if _, err := os.Stat(dir); err == nil {
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	slices.Sort(dirs)
+	return dirs
+}
+
+// homeProviderDirs is where each provider keeps its data under one home
+// directory, on every platform at once: a directory that does not exist is
+// simply skipped.
+func homeProviderDirs(home string) map[Provider][]string {
+	copilot := []string{filepath.Join(home, ".copilot")}
 	return map[Provider][]string{
-		ProviderClaude:   {filepath.Join(home, ".claude")},
+		// Claude Code's own directory, then the desktop app's, which keeps a
+		// Claude Code directory per Cowork or Code session.
+		ProviderClaude: {
+			filepath.Join(home, ".claude"),
+			filepath.Join(home, "Library", "Application Support", "Claude"),
+			filepath.Join(home, "AppData", "Roaming", "Claude"),
+			filepath.Join(home, ".config", "Claude"),
+			filepath.Join(home, ".config", "claude"),
+		},
 		ProviderCodex:    {filepath.Join(home, ".codex")},
-		ProviderCopilot:  {filepath.Join(home, ".copilot")},
+		ProviderCopilot:  copilot,
 		ProviderGemini:   {filepath.Join(home, ".gemini", "tmp")},
 		ProviderKimi:     {filepath.Join(home, ".kimi"), filepath.Join(home, ".kimi-code")},
 		ProviderQwen:     {filepath.Join(home, ".qwen")},
@@ -704,11 +1065,50 @@ func DefaultProviderDirs() map[Provider][]string {
 			filepath.Join(home, "AppData", "Local", "opencode"),
 			filepath.Join(home, "AppData", "Roaming", "opencode"),
 		},
+		// Goose picks its directories with etcetera's app strategy: XDG on
+		// Linux and macOS alike, %APPDATA%\Block\goose\data on Windows. Older
+		// releases used ~/.local/share/Block/goose.
 		ProviderGoose: {
 			filepath.Join(home, ".local", "share", "goose", "sessions", "sessions.db"),
-			filepath.Join(home, "Library", "Application Support", "goose", "sessions", "sessions.db"),
+			filepath.Join(home, "AppData", "Roaming", "Block", "goose", "data", "sessions", "sessions.db"),
 			filepath.Join(home, ".local", "share", "Block", "goose", "sessions", "sessions.db"),
 		},
 		ProviderWorkbuddy: {filepath.Join(home, ".workbuddy")},
+		// Every Antigravity product keeps a directory of its own next to
+		// Gemini CLI's; the provider finds them under this one.
+		ProviderAntigravity: {
+			filepath.Join(home, ".gemini"),
+			filepath.Join(home, ".config", "antigravity"),
+		},
+		// The app's global storage, where each platform puts it.
+		ProviderCursor: {
+			filepath.Join(home, ".config", "Cursor", "User", "globalStorage"),
+			filepath.Join(home, "Library", "Application Support", "Cursor", "User", "globalStorage"),
+			filepath.Join(home, "AppData", "Roaming", "Cursor", "User", "globalStorage"),
+		},
 	}
+}
+
+// hostVersion reads the version of what a heartbeat came from — the editor,
+// or the app in front — out of the string its reporter identifies itself
+// with: "<host>/<host version> <plugin>/<plugin version>", e.g. "Visual Studio
+// Code/1.105.0 tokitoki-vscode/0.4.2" or "Slack/4.41.105 tokitoki-macos/0.1.9".
+// The host's name may hold spaces; its version does not. Empty when the string
+// is shaped any other way — a version is reported, never guessed.
+func hostVersion(plugin string) string {
+	plugin = strings.TrimSpace(plugin)
+	cut := strings.LastIndex(plugin, " ")
+	if cut < 0 {
+		return ""
+	}
+	editor := strings.TrimSpace(plugin[:cut])
+	slash := strings.LastIndex(editor, "/")
+	if slash < 0 || slash == len(editor)-1 {
+		return ""
+	}
+	version := editor[slash+1:]
+	if version[0] < '0' || version[0] > '9' || strings.ContainsAny(version, " \t") {
+		return ""
+	}
+	return version
 }

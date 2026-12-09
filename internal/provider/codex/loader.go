@@ -30,6 +30,7 @@ type sessionMetaPayload struct {
 	ID         string `json:"id"`
 	CWD        string `json:"cwd"`
 	Originator string `json:"originator"`
+	CLIVersion string `json:"cli_version"`
 	// "vscode", "cli", or for a thread another thread spawned,
 	// {"subagent": {...}}. Raw: only that last shape is read.
 	Source json.RawMessage `json:"source"`
@@ -38,6 +39,9 @@ type sessionMetaPayload struct {
 type turnContextPayload struct {
 	CWD   string `json:"cwd"`
 	Model string `json:"model"`
+	// Effort is the reasoning level the turn's requests are made at. Absent
+	// from rollouts written before the CLI recorded it.
+	Effort *string `json:"effort"`
 }
 
 type eventPayload struct {
@@ -59,18 +63,43 @@ type eventPayload struct {
 	Info  struct {
 		LastTokenUsage  *tokenUsagePayload `json:"last_token_usage"`
 		TotalTokenUsage *tokenUsagePayload `json:"total_token_usage"`
+		// IncludesReasoning is codex saying outright whether output_tokens
+		// already counts the reasoning tokens. Older rollouts do not say.
+		IncludesReasoning *bool `json:"last_usage_includes_reasoning"`
 	} `json:"info"`
 }
 
 type tokenUsagePayload struct {
 	InputTokens           uint64 `json:"input_tokens"`
 	CachedInputTokens     uint64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens uint64 `json:"cache_write_input_tokens"`
 	OutputTokens          uint64 `json:"output_tokens"`
 	ReasoningOutputTokens uint64 `json:"reasoning_output_tokens"`
 	TotalTokens           uint64 `json:"total_tokens"`
 }
 
+// usageRecordPayload is a top-level token_usage_record: what one API response
+// cost, written the moment the response ends. The token_count that normally
+// follows repeats the same usage; a response the turn was aborted on, or a
+// compaction request, gets no token_count at all and is only ever here.
+type usageRecordPayload struct {
+	ResponseID string             `json:"response_id"`
+	Usage      *tokenUsagePayload `json:"usage"`
+}
+
+// usageRecord is a token_usage_record waiting to learn whether a token_count
+// will bill it.
+type usageRecord struct {
+	timestamp  time.Time
+	responseID string
+	usage      tokenUsagePayload
+	// effort is the level of the turn the response was made in. The record
+	// may not be billed until a later turn has begun at another level.
+	effort string
+}
+
 func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := UsageFiles(paths)
 	entries := make([]usage.Entry, 0)
 	for _, file := range files {
@@ -79,7 +108,8 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 		}
 		fileEntries, err := ReadUsageFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			if projectFilter != "" && entry.Project != projectFilter && entry.ProjectPath != projectFilter {
@@ -88,7 +118,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 			entries = append(entries, entry)
 		}
 	}
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func UsageFiles(paths []string) []string {
@@ -141,6 +171,13 @@ func ReadUsageFile(path string) ([]usage.Entry, error) {
 		}
 		return nil, readErr
 	}
+	// A record still waiting at the end of the file belongs to the call in
+	// progress: its token_count is written once the call's tool has run,
+	// which can take minutes. It is left alone, and nothing about it is kept.
+	// The file grows when the call ends, and the read that follows bills it
+	// from what is then written after it — its token_count, or an abort or
+	// the next request — the same way whenever that read happens. A process
+	// killed at this point leaves it unbilled until the session is resumed.
 	return entries, nil
 }
 
@@ -148,8 +185,13 @@ type fileState struct {
 	sessionID   string
 	projectPath string
 	model       string
-	language    string
-	client      string
+	// effort is the reasoning level of the turn in progress: each turn opens
+	// with a turn_context that says it, and the calls after it are made at it.
+	effort   string
+	language string
+	client   string
+	// version is the codex build that wrote the rollout (cli_version).
+	version string
 	// awaiting holds parsed patches keyed by call_id until their tool output
 	// confirms the patch actually applied; pending holds confirmed patches
 	// waiting to be folded into the next token_count entry.
@@ -169,6 +211,8 @@ type fileState struct {
 	// subagent is set for a thread another thread spawned, whose rollout
 	// opens with a copy of its parent's turns: it emits no prompts.
 	subagent bool
+	// record is the last token_usage_record no token_count has billed yet.
+	record *usageRecord
 }
 
 type patchFile struct {
@@ -211,6 +255,9 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 		if client := usage.NormalizeClient(payload.Originator); client != "" {
 			state.client = client
 		}
+		if version := strings.TrimSpace(payload.CLIVersion); version != "" {
+			state.version = version
+		}
 		var source struct {
 			Subagent json.RawMessage `json:"subagent"`
 		}
@@ -229,11 +276,37 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 		if strings.TrimSpace(payload.Model) != "" {
 			state.model = payload.Model
 		}
+		// A turn_context without the field says nothing about this turn, and
+		// the previous turn's level is not this one's.
+		state.effort = ""
+		if payload.Effort != nil {
+			state.effort = usage.NormalizeEffort(*payload.Effort)
+		}
 		return nil
+	case "token_usage_record":
+		var payload usageRecordPayload
+		if err := json.Unmarshal(envelope.Payload, &payload); err != nil || payload.Usage == nil {
+			return nil
+		}
+		timestamp, err := time.Parse(time.RFC3339Nano, envelope.Timestamp)
+		if err != nil {
+			return nil
+		}
+		// A second record while one still waits means no token_count came
+		// for the first: it is billed from the record itself.
+		entries := state.flushRecord()
+		state.record = &usageRecord{timestamp: timestamp, responseID: payload.ResponseID, usage: *payload.Usage, effort: state.effort}
+		return entries
 	case "event_msg":
 		var payload eventPayload
 		if err := json.Unmarshal(envelope.Payload, &payload); err != nil {
 			return nil
+		}
+		// A turn boundary settles a waiting record: its token_count would
+		// have come before the turn ended or the next one began.
+		switch payload.Type {
+		case "task_started", "task_complete", "turn_aborted":
+			return append(state.flushRecord(), state.turnBoundary(envelope.Timestamp, payload)...)
 		}
 		// Newer codex confirms patches with a dedicated event instead of a
 		// tool output; either resolves the same awaiting call_id.
@@ -248,12 +321,6 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 				return nil
 			}
 			return state.toolResult(envelope.Timestamp, payload.CallID, statusOf(*payload.Success))
-		}
-		if payload.Type == "task_started" {
-			return state.promptStart(envelope.Timestamp, payload.TurnID)
-		}
-		if payload.Type == "task_complete" || payload.Type == "turn_aborted" {
-			return state.promptEnd(envelope.Timestamp, payload)
 		}
 		if payload.Type == "item_completed" {
 			return toolEntriesFromItem(envelope.Timestamp, payload.Item, state)
@@ -286,25 +353,18 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 			}
 			state.prevTotal = total
 		}
+		// This token_count is the bill for the record that preceded it,
+		// however long after it came: the call is keyed as it always was.
+		if state.record != nil && state.record.usage == last {
+			state.record = nil
+		}
 		// A turn that cost nothing is not a request.
 		if last == (tokenUsagePayload{}) {
 			return nil
 		}
 
-		entry := usage.Entry{
-			Provider:    usage.ProviderCodex,
-			Timestamp:   timestamp,
-			Date:        timestamp.In(time.Local).Format("2006-01-02"),
-			Project:     projectName(state.projectPath),
-			ProjectPath: state.projectPath,
-			SessionID:   state.sessionID,
-			Model:       state.model,
-			Language:    stateLanguage(state),
-			OS:          usage.NormalizeOS(runtime.GOOS),
-			Client:      state.client,
-			Usage:       accountUsage(last),
-		}
-		entry.ID = StableEntryID(entry)
+		entry := state.callEntry(timestamp, last, payload.Info.IncludesReasoning)
+		entry.ID = callID(entry, last)
 		applyPatches(&entry, state.pending)
 		state.pending = nil
 		return []usage.Entry{entry}
@@ -313,25 +373,101 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 	}
 }
 
+// turnBoundary emits the prompt half a task_started, task_complete or
+// turn_aborted event carries.
+func (state *fileState) turnBoundary(timestamp string, payload eventPayload) []usage.Entry {
+	if payload.Type == "task_started" {
+		return state.promptStart(timestamp, payload.TurnID)
+	}
+	return state.promptEnd(timestamp, payload)
+}
+
+// callEntry builds the api_call entry for one response's usage.
+func (state *fileState) callEntry(timestamp time.Time, tokens tokenUsagePayload, includesReasoning *bool) usage.Entry {
+	return usage.Entry{
+		Provider:        usage.ProviderCodex,
+		Timestamp:       timestamp,
+		Date:            timestamp.In(time.Local).Format("2006-01-02"),
+		Project:         projectName(state.projectPath),
+		ProjectPath:     state.projectPath,
+		SessionID:       state.sessionID,
+		Model:           state.model,
+		ReasoningEffort: state.effort,
+		Language:        stateLanguage(state),
+		OS:              usage.NormalizeOS(runtime.GOOS),
+		Client:          state.client,
+		ProviderVersion: state.version,
+		Usage:           accountUsage(tokens, includesReasoning),
+	}
+}
+
+// flushRecord bills a token_usage_record that no token_count followed: a
+// response the turn was aborted on, or a compaction request. It is keyed on
+// the response id, which is the API's own and survives the session being
+// copied into another file.
+func (state *fileState) flushRecord() []usage.Entry {
+	record := state.record
+	state.record = nil
+	if record == nil || record.usage == (tokenUsagePayload{}) {
+		return nil
+	}
+	return []usage.Entry{state.recordEntry(record)}
+}
+
+// recordEntry builds the api_call a token_usage_record is billed as.
+func (state *fileState) recordEntry(record *usageRecord) usage.Entry {
+	entry := state.callEntry(record.timestamp, record.usage, nil)
+	entry.ReasoningEffort = record.effort
+	if record.responseID != "" {
+		entry.ID = usage.StableID(string(usage.ProviderCodex), "response", record.responseID)
+	} else {
+		entry.ID = callID(entry, record.usage)
+	}
+	return entry
+}
+
 func stateLanguage(state *fileState) string {
 	return usage.NormalizeLanguage(state.language)
 }
 
-// accountUsage maps a raw codex token payload to our accounting: input_tokens
-// is the FULL prompt (cached + non-cached), so real input = input - cached
-// and the cached portion is cache read. Matches ccusage.
-func accountUsage(tokens tokenUsagePayload) usage.TokenUsage {
-	nonCached := uint64(0)
-	if tokens.CachedInputTokens <= tokens.InputTokens {
-		nonCached = tokens.InputTokens - tokens.CachedInputTokens
+// accountUsage maps a raw codex token payload to our accounting, whose buckets
+// are disjoint and add up to codex's own total_tokens:
+//
+//   - input_tokens is the FULL prompt, so the cached portion (cache read) and
+//     the portion written to the cache (cache creation) are taken out of it.
+//     Matches ccusage.
+//   - output_tokens already counts the reasoning tokens — total_tokens is
+//     input + output, with reasoning never added on top — so reasoning is
+//     taken out of output. Sending both whole bills every reasoning token
+//     twice, since reasoning is priced at the output rate.
+func accountUsage(tokens tokenUsagePayload, includesReasoning *bool) usage.TokenUsage {
+	cacheRead := min(tokens.CachedInputTokens, tokens.InputTokens)
+	cacheWrite := min(tokens.CacheWriteInputTokens, tokens.InputTokens-cacheRead)
+	output := tokens.OutputTokens
+	if reasoningInsideOutput(tokens, includesReasoning) {
+		output -= min(tokens.ReasoningOutputTokens, output)
 	}
 	return usage.TokenUsage{
-		InputTokens:           nonCached,
-		CacheReadInputTokens:  tokens.CachedInputTokens,
-		OutputTokens:          tokens.OutputTokens,
-		ReasoningOutputTokens: tokens.ReasoningOutputTokens,
-		TotalTokens:           tokens.TotalTokens,
+		InputTokens:              tokens.InputTokens - cacheRead - cacheWrite,
+		CacheReadInputTokens:     cacheRead,
+		CacheCreationInputTokens: cacheWrite,
+		OutputTokens:             output,
+		ReasoningOutputTokens:    tokens.ReasoningOutputTokens,
+		TotalTokens:              tokens.TotalTokens,
 	}
+}
+
+// reasoningInsideOutput reports whether output_tokens already counts the
+// reasoning tokens. Codex says so itself in newer rollouts. Where it does
+// not, it is the rule — except for a record whose own total proves the
+// opposite by adding reasoning on top of input and output.
+func reasoningInsideOutput(tokens tokenUsagePayload, includesReasoning *bool) bool {
+	if includesReasoning != nil {
+		return *includesReasoning
+	}
+	disjoint := tokens.ReasoningOutputTokens > 0 &&
+		tokens.TotalTokens == tokens.InputTokens+tokens.OutputTokens+tokens.ReasoningOutputTokens
+	return !disjoint
 }
 
 // handleResponseItem tracks file-modifying tool calls. A patch is parsed from
@@ -470,10 +606,10 @@ func parsePatchEnvelope(text, cwd string) []patchFile {
 
 func resolvePatchPath(cwd, path string) string {
 	path = strings.TrimSpace(path)
-	if path == "" || filepath.IsAbs(path) || strings.TrimSpace(cwd) == "" {
+	if path == "" || usage.IsAbs(path) || strings.TrimSpace(cwd) == "" {
 		return path
 	}
-	return filepath.Join(cwd, path)
+	return usage.ResolvePath(cwd, path)
 }
 
 // outputSucceeded reports whether a tool output confirms the patch applied.
@@ -666,6 +802,38 @@ func candidatesFromText(text string, weight int) []langdetect.Candidate {
 // eventually double-counts. Two token events in one session sharing the same
 // millisecond and identical counts are the same event; collapsing them is
 // correct.
+// callID keys a call on its session, its moment, its model and the token
+// counts codex recorded for it.
+//
+// This composition is frozen: the server dedupes on the ID alone. The token
+// fields are therefore taken from the raw record, spelled exactly as they were
+// when the first events were uploaded — input less cached, a zero where a
+// cached count was never set, output whole — and not from entry.Usage, whose
+// split between buckets has changed since and may change again.
+func callID(entry usage.Entry, raw tokenUsagePayload) string {
+	nonCached := uint64(0)
+	if raw.CachedInputTokens <= raw.InputTokens {
+		nonCached = raw.InputTokens - raw.CachedInputTokens
+	}
+	return usage.StableID(
+		string(usage.ProviderCodex),
+		entry.SessionID,
+		entry.Timestamp.Format(time.RFC3339Nano),
+		entry.Model,
+		strconv.FormatUint(nonCached, 10),
+		"0",
+		strconv.FormatUint(raw.OutputTokens, 10),
+		strconv.FormatUint(raw.ReasoningOutputTokens, 10),
+		strconv.FormatUint(raw.TotalTokens, 10),
+	)
+}
+
+// StableEntryID computes the same key as callID from a stored entry.
+//
+// It is only right for an entry stored before reasoning and cache writes were
+// split out of output and input, when entry.Usage still mirrored the raw
+// record. That is the one caller it has: the store's one-time rekey of events
+// written by binaries older than the split (usagedb.rekeyCodexEvents).
 func StableEntryID(entry usage.Entry) string {
 	return usage.StableID(
 		string(usage.ProviderCodex),

@@ -1,6 +1,5 @@
 // Code generated from Go's zoneinfo_abbrs_windows.go (itself generated from
 // the Unicode CLDR windowsZones.xml). DO NOT EDIT.
-// Regenerate with: python3 scripts/gen-windows-zones.py
 
 package usage
 

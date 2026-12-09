@@ -26,6 +26,7 @@ type tokenUsage struct {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := make([]string, 0)
 	for _, root := range paths {
 		files = append(files, collectChatFiles(root)...)
@@ -37,7 +38,8 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 	for _, file := range files {
 		fileEntries, err := parseChatFile(file)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		for _, entry := range fileEntries {
 			entriesByID[entry.ID] = entry
@@ -48,7 +50,7 @@ func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error)
 		entries = append(entries, entry)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func collectChatFiles(root string) []string {

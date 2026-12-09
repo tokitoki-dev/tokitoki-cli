@@ -24,18 +24,20 @@ func chatFiles(paths []string) []string {
 }
 
 func loadEntries(paths []string, filter usage.FileFilter) ([]usage.Entry, error) {
+	var skipped usage.UnreadableFiles
 	files := agentdata.FilterFiles(chatFiles(paths), filter)
 
 	entries := make([]usage.Entry, 0)
 	for _, file := range files {
 		fileEntries, _, err := parseChatFileFrom(file, 0)
 		if err != nil {
-			return nil, err
+			skipped.Add(file, err)
+			continue
 		}
 		entries = append(entries, fileEntries...)
 	}
 	usageprovider.SortEntries(entries)
-	return entries, nil
+	return entries, skipped.Err()
 }
 
 func isChatFile(path string) bool {

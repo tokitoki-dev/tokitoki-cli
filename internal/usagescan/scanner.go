@@ -9,13 +9,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/tokitoki-dev/tokitoki-cli/internal/agentdb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/project"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/amp"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/antigravity"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/claude"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/codebuff"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/codex"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/copilot"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/cursor"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/droid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/gemini"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/provider/goose"
@@ -30,6 +34,7 @@ import (
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/usageprovider"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/wsl"
 )
 
 type Scanner struct {
@@ -40,7 +45,25 @@ type Scanner struct {
 	// Logger receives warnings about project identity files that exist but
 	// cannot be read. Nil discards them.
 	Logger *slog.Logger
+
+	// snapshotted and snapshotEvery are agentdb.ReadsSnapshot and
+	// snapshotInterval; fields so tests can stand in.
+	snapshotted   func(path string) bool
+	snapshotEvery time.Duration
 }
+
+// snapshotInterval is the least time between two reads of one database that
+// is read from a copy (see agentdb.OpenSQLite). An agent left running writes
+// to its database all the time, so every scan finds it changed, and every
+// read copies the whole file out of the distribution to pick up a few rows.
+// Reading it this often at most costs nothing but minutes: a database passed
+// over keeps its recorded state and its cursors, and the next read that is
+// due takes everything written since.
+const snapshotInterval = 10 * time.Minute
+
+// snapshotKeyPrefix starts the meta keys that hold when each such database
+// was last read.
+const snapshotKeyPrefix = "wsl-snapshot:"
 
 // Result describes how many usage events were processed for each provider.
 type Result struct {
@@ -72,6 +95,8 @@ func DefaultProviders() []usageprovider.Provider {
 		opencode.Provider{},
 		goose.Provider{},
 		workbuddy.Provider{},
+		antigravity.Provider{},
+		cursor.Provider{},
 	}
 }
 
@@ -82,8 +107,10 @@ func New(db *usagedb.DB, providers ...usageprovider.Provider) *Scanner {
 		providers = DefaultProviders()
 	}
 	scanner := &Scanner{
-		db:        db,
-		providers: make(map[usage.Provider]usageprovider.Provider, len(providers)),
+		db:            db,
+		providers:     make(map[usage.Provider]usageprovider.Provider, len(providers)),
+		snapshotted:   agentdb.ReadsSnapshot,
+		snapshotEvery: snapshotInterval,
 	}
 	for _, provider := range providers {
 		scanner.registerProvider(provider)
@@ -116,14 +143,25 @@ func (s *Scanner) Scan(providerDirs map[usage.Provider][]string) (Result, error)
 			errs = append(errs, fmt.Errorf("no usage provider registered for %q", providerID))
 			continue
 		}
-		providerResult, err := s.scanProvider(provider, dirs, scanned)
-		result.setProviderResult(providerID, providerResult)
-		if err != nil {
-			errs = append(errs, err)
-			// Logged here, where the provider is still known. The caller gets
-			// these joined with whatever else went wrong in the run, and a
-			// joined error names nobody.
-			s.log(slog.LevelError, "provider scan failed", "provider", string(providerID), "error", err)
+		for _, group := range groupByRoot(dirs) {
+			providerResult, err := s.scanProvider(provider, group.dirs, group.root, scanned)
+			result.addProviderResult(providerID, providerResult)
+			if err != nil && group.root != "" {
+				// A distribution can stop between listing and reading, and its
+				// share then vanishes mid-scan. That is the distribution's
+				// state, not a fault of this run: what was read is kept, the
+				// rest waits for the next scan that finds it running, and
+				// Windows' own data still goes up now.
+				s.log(slog.LevelWarn, "WSL scan incomplete", "provider", string(providerID), "distro", group.root, "error", err)
+				continue
+			}
+			if err != nil {
+				errs = append(errs, err)
+				// Logged here, where the provider is still known. The caller
+				// gets these joined with whatever else went wrong in the run,
+				// and a joined error names nobody.
+				s.log(slog.LevelError, "provider scan failed", "provider", string(providerID), "error", err)
+			}
 		}
 	}
 
@@ -159,14 +197,16 @@ func (s *Scanner) logResult(result Result) {
 	s.log(level, "scan finished", "parsed", parsed, "inserted", inserted, slog.Group("queued", queued...))
 }
 
-func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
+func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
 	var result ProviderResult
 	configured := providerWithPaths(provider, paths)
 	if streamer, ok := configured.(streamProvider); ok {
-		return s.scanStreaming(streamer, scanned)
+		return s.scanStreaming(provider.Provider(), streamer, root, scanned)
 	}
 	pending := make(map[string]usagedb.FileState)
+	started := time.Now()
 	if filterable, ok := configured.(filterConfiguredProvider); ok && scanned != nil {
+		due := make(map[string]bool)
 		configured = filterable.WithFileFilter(func(path string) bool {
 			info, err := os.Stat(path)
 			if err != nil || info.IsDir() {
@@ -176,15 +216,29 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 			if previous, ok := scanned[path]; ok && unchanged(previous, state) {
 				return false
 			}
-			pending[path] = state
+			// Passed over before its state is recorded, so it is still
+			// changed the next time it is asked about.
+			if !s.snapshotDue(path, due) {
+				return false
+			}
+			if settled(info.ModTime(), started) {
+				pending[path] = state
+			}
 			return true
 		})
 	}
+	if seekable, ok := configured.(cursorConfiguredProvider); ok && scanned != nil {
+		configured = seekable.WithRowCursors(tableCursors{scanned: scanned, pending: pending})
+	}
 	entries, err := configured.Entries()
-	if err != nil {
+	unreadable, partial := usage.AsUnreadable(err)
+	if err != nil && !partial {
 		return result, err
 	}
-	s.resolveProjects(entries)
+	if partial {
+		s.passOver(provider.Provider(), unreadable, pending)
+	}
+	s.prepare(entries, root)
 	insert := s.db.InsertEvents
 	if totals, ok := configured.(totalsProvider); ok && totals.ReportsRunningTotals() {
 		insert = s.db.InsertGrowth
@@ -194,7 +248,9 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 		return result, err
 	}
 	// The stat snapshots were taken before parsing, so a write that lands
-	// mid-scan still changes the stored state and forces a re-scan.
+	// mid-scan still changes the stored state and forces a re-scan. The table
+	// cursors ride along in the same write: a cursor that moved without its
+	// events being stored would skip them for good.
 	if err := s.db.UpsertScannedFiles(pending); err != nil {
 		return result, err
 	}
@@ -211,6 +267,55 @@ func (s *Scanner) scanProvider(provider usageprovider.Provider, paths []string, 
 // offset behind its size while still being unchanged.
 func unchanged(previous, current usagedb.FileState) bool {
 	return previous.Size == current.Size && previous.MtimeNS == current.MtimeNS
+}
+
+// snapshotDue reports whether a changed file may be read now. Every file may
+// but a database read from a copy, which is read once per snapshotEvery.
+//
+// A database is asked about twice in one scan, as itself and as its
+// write-ahead log (agentdb.SQLiteChanged). Both get the one answer, kept in
+// decided: the first question claims the turn, and asking again would find it
+// taken.
+func (s *Scanner) snapshotDue(path string, decided map[string]bool) bool {
+	database := strings.TrimSuffix(path, "-wal")
+	if !s.snapshotted(database) {
+		return true
+	}
+	if due, ok := decided[database]; ok {
+		return due
+	}
+	// Agents inside a distribution keep transcripts there too. Those are read
+	// in place from where the last read stopped, and are never held back.
+	if database == path && !agentdb.IsSQLiteFile(path) {
+		return true
+	}
+	due, err := s.db.Due(snapshotKeyPrefix+database, s.snapshotEvery)
+	if err != nil {
+		// Reading too often is wasted work; not reading is lost data.
+		due = true
+	}
+	decided[database] = due
+	return due
+}
+
+// unsettledFor is how long after a file's last write its size and mtime are
+// not yet taken as the measure of what it holds.
+const unsettledFor = 2 * time.Second
+
+// settled reports whether a file's stat can be recorded as "read up to
+// here". Size and mtime tell one state of a file from the next only when a
+// write changes one of them, and that is not a given: a database rewrites a
+// page without growing, and a filesystem stamps mtime on a clock that ticks —
+// every few milliseconds here, every second or two elsewhere. A write that
+// lands in the same tick as the one before it, after the scan has read the
+// file, leaves the stat exactly as recorded and would never be seen.
+//
+// So the stat of a file written within the last couple of seconds is not
+// recorded at all. The next scan finds the file changed whatever happened to
+// it, reads it again, and records it once it has been quiet long enough for
+// any further write to show.
+func settled(modified, scanStarted time.Time) bool {
+	return scanStarted.Sub(modified) >= unsettledFor
 }
 
 // fullyConsumed reports whether the recorded offset reached the end of the
@@ -233,7 +338,7 @@ func fullyConsumed(state usagedb.FileState) bool {
 // the two costs a re-parse of one file, which is wasted work. The reverse
 // order would record progress over events that were never stored, and that is
 // lost data — see UpsertScannedFiles.
-func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usagedb.FileState) (ProviderResult, error) {
+func (s *Scanner) scanStreaming(providerID usage.Provider, streamer streamProvider, root string, scanned map[string]usagedb.FileState) (ProviderResult, error) {
 	var result ProviderResult
 
 	// A file whose stat is unchanged holds nothing new. Skipping it here is
@@ -288,7 +393,7 @@ func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usag
 	}
 
 	emit := func(path string, entries []usage.Entry, offset int64) error {
-		s.resolveProjects(entries)
+		s.prepare(entries, root)
 		inserted, err := s.db.InsertEvents(entries)
 		if err != nil {
 			return err
@@ -307,7 +412,34 @@ func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usag
 		return s.db.UpsertScannedFiles(map[string]usagedb.FileState{path: state})
 	}
 
-	return result, streamer.StreamEntries(resume, emit)
+	err := streamer.StreamEntries(resume, emit)
+	if unreadable, partial := usage.AsUnreadable(err); partial {
+		// Their offsets were never moved, so nothing is left to forget.
+		s.passOver(providerID, unreadable, nil)
+		return result, nil
+	}
+	return result, err
+}
+
+// passOver logs the files a provider could not read and forgets what was
+// noted about them this scan, so the next scan reads them again — the
+// permission fixed, the disk back — rather than taking them for read.
+// A database's state is its file's, its write-ahead log's and its tables'
+// cursors, and all of them go.
+func (s *Scanner) passOver(provider usage.Provider, unreadable *usage.UnreadableFiles, pending map[string]usagedb.FileState) {
+	unreadable.Each(func(path string, err error) {
+		s.log(slog.LevelWarn, "source file skipped", "provider", string(provider), "path", path, "error", err)
+		if pending == nil {
+			return
+		}
+		delete(pending, path)
+		delete(pending, path+"-wal")
+		for key := range pending {
+			if strings.HasPrefix(key, path+"#") {
+				delete(pending, key)
+			}
+		}
+	})
 }
 
 // resolveProjects replaces each entry's project with the one project.Resolve
@@ -318,6 +450,62 @@ func (s *Scanner) scanStreaming(streamer streamProvider, scanned map[string]usag
 //
 // It runs after providers have built their event IDs, so a project decided
 // differently never changes an ID and never re-uploads an event.
+// prepare finishes what a provider read before it is queued: what kind of
+// activity it is, and which project it belongs to. Everything a provider reads
+// is an agent's log, so this is where an event becomes "ai" — stated here,
+// once, rather than assumed by the server of any event that names no type.
+// It runs after providers have built their event IDs, and no ID includes
+// either field, so neither can re-upload an event.
+//
+// root is the WSL distribution share the entries were read from, or empty.
+// An agent there recorded Linux paths, which are made paths this machine can
+// open before anything looks for the repository they are in.
+func (s *Scanner) prepare(entries []usage.Entry, root string) {
+	for i := range entries {
+		entries[i].SourceType = usage.SourceTypeAI
+		if root != "" {
+			hostPaths(&entries[i], root)
+		}
+	}
+	s.resolveProjects(entries)
+}
+
+// hostPaths turns the paths an agent inside WSL recorded into Windows paths.
+func hostPaths(entry *usage.Entry, root string) {
+	entry.ProjectPath = wsl.HostPath(root, entry.ProjectPath)
+	entry.Entity = wsl.HostPath(root, entry.Entity)
+	for i := range entry.Files {
+		entry.Files[i].Path = wsl.HostPath(root, entry.Files[i].Path)
+	}
+}
+
+// rootGroup is the dirs of one provider that lie in one place: this machine
+// (root empty) or one WSL distribution.
+type rootGroup struct {
+	root string
+	dirs []string
+}
+
+// groupByRoot splits a provider's dirs by the WSL distribution they lie in,
+// keeping the order they were given in. Each group is scanned on its own so
+// its entries are translated against the one distribution they came from.
+func groupByRoot(dirs []string) []rootGroup {
+	var groups []rootGroup
+	index := make(map[string]int)
+	for _, dir := range dirs {
+		root, _ := wsl.Root(dir)
+		key := strings.ToLower(root)
+		i, ok := index[key]
+		if !ok {
+			i = len(groups)
+			index[key] = i
+			groups = append(groups, rootGroup{root: root})
+		}
+		groups[i].dirs = append(groups[i].dirs, dir)
+	}
+	return groups
+}
+
 func (s *Scanner) resolveProjects(entries []usage.Entry) {
 	type cacheKey struct {
 		entityDir   string
@@ -405,6 +593,34 @@ type filterConfiguredProvider interface {
 	WithFileFilter(filter usage.FileFilter) usageprovider.Provider
 }
 
+// cursorConfiguredProvider is implemented by providers that read a database
+// and can pick a table up where the previous scan left it. Providers without
+// it read their databases whole.
+type cursorConfiguredProvider interface {
+	WithRowCursors(cursors usage.RowCursors) usageprovider.Provider
+}
+
+// tableCursors keeps table cursors in the scanned-files state, one row per
+// table next to the rows of the files: a table's row has the cursor where a
+// file's has its read offset, and no size or mtime of its own — the database
+// file and its write-ahead log have rows for those.
+type tableCursors struct {
+	scanned map[string]usagedb.FileState
+	pending map[string]usagedb.FileState
+}
+
+func (c tableCursors) Load(key string) (usage.RowCursor, bool) {
+	state, ok := c.scanned[key]
+	if !ok {
+		return usage.RowCursor{}, false
+	}
+	return usage.RowCursor{Position: state.Offset, Mark: state.Mark}, true
+}
+
+func (c tableCursors) Save(key string, cursor usage.RowCursor) {
+	c.pending[key] = usagedb.FileState{Offset: cursor.Position, Mark: cursor.Mark}
+}
+
 func providerWithPaths(provider usageprovider.Provider, paths []string) usageprovider.Provider {
 	configured, ok := provider.(pathConfiguredProvider)
 	if !ok {
@@ -448,11 +664,14 @@ func (s *Scanner) scanOrder(providerDirs map[usage.Provider][]string) []usage.Pr
 	return append(order, unknown...)
 }
 
-func (r *Result) setProviderResult(provider usage.Provider, result ProviderResult) {
+func (r *Result) addProviderResult(provider usage.Provider, result ProviderResult) {
 	if r.Providers == nil {
 		r.Providers = make(map[usage.Provider]ProviderResult)
 	}
-	r.Providers[provider] = result
+	total := r.Providers[provider]
+	total.EventsParsed += result.EventsParsed
+	total.EventsInserted += result.EventsInserted
+	r.Providers[provider] = total
 }
 
 func filterPaths(paths []string) []string {

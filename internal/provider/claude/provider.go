@@ -36,14 +36,14 @@ func (Provider) Provider() usage.Provider {
 // Entries loads normalized Claude usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
 	entries, err := LoadEntriesFromPaths(p.paths, "", p.filter)
-	if err != nil {
+	if usage.Fatal(err) {
 		return nil, err
 	}
 	converted := ConvertEntries(entries)
 	sort.Slice(converted, func(i, j int) bool {
 		return converted[i].Timestamp.After(converted[j].Timestamp)
 	})
-	return converted, nil
+	return converted, err
 }
 
 // StreamEntries parses each transcript from where the previous scan stopped
@@ -57,17 +57,21 @@ func (p Provider) Entries() ([]usage.Entry, error) {
 // Entries are not sorted here. Ordering is a presentation concern of Entries;
 // what emit does with these is store them, keyed by id.
 func (p Provider) StreamEntries(resume func(path string) int64, emit func(path string, entries []usage.Entry, offset int64) error) error {
+	var skipped usage.UnreadableFiles
 	for _, file := range UsageFiles(p.paths, "") {
 		if p.filter != nil && !p.filter(file) {
 			continue
 		}
 		loaded, offset, err := ReadUsageFileFrom(file, resume(file))
 		if err != nil {
-			return err
+			// Passed over with its offset where it was: see
+			// usageprovider.StreamFiles.
+			skipped.Add(file, err)
+			continue
 		}
 		if err := emit(file, ConvertEntries(loaded), offset); err != nil {
 			return err
 		}
 	}
-	return nil
+	return skipped.Err()
 }

@@ -19,77 +19,69 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"runtime"
 	"time"
 
 	"github.com/tokitoki-dev/tokitoki-cli/internal/buildinfo"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/machineid"
 	"github.com/tokitoki-dev/tokitoki-cli/internal/store"
-	"github.com/tokitoki-dev/tokitoki-cli/internal/usage"
+	"github.com/tokitoki-dev/tokitoki-cli/internal/usagedb"
 )
 
 const (
 	pingInterval = 24 * time.Hour
 	pingTimeout  = 10 * time.Second
-	stampName    = "last-ping"
+	stampKey     = "ping"
 
 	// OptOutEnv disables the install ping when set to any non-empty value.
 	OptOutEnv = "TOKITOKI_NO_TELEMETRY"
 )
 
+// payload is what a ping says about the install. Which build it is — the
+// version, the OS, the architecture — is not here: the User-Agent header says
+// it on every request, and the server reads it from there.
 type payload struct {
-	MachineID  string `json:"machine_id"`
-	Platform   string `json:"platform"`
-	Arch       string `json:"arch"`
-	AppVersion string `json:"app_version"`
-	HasAPIKey  bool   `json:"has_api_key"`
+	MachineID string `json:"machine_id"`
+	HasAPIKey bool   `json:"has_api_key"`
 }
 
 // MaybePing reports this install at most once per pingInterval across
-// processes. The stamp file's mtime is the whole record — written before the
-// attempt so network failures are throttled the same as successes. A missing
-// stamp is a fresh install, which pings immediately.
+// processes. The claim is made before the attempt, so network failures are
+// throttled the same as successes. An install that never pinged pings
+// immediately.
 func MaybePing(logger *slog.Logger, baseURL string) {
-	dir, ok := pingDir()
-	if !ok {
-		return
-	}
-	stamp := store.StatePath(dir, stampName)
-	if info, err := os.Stat(stamp); err == nil && time.Since(info.ModTime()) < pingInterval {
-		return
-	}
-	ping(logger, dir, baseURL)
+	pingEvery(logger, baseURL, pingInterval)
 }
 
 // Ping reports this install now, ignoring the throttle, and resets it. Used
 // after `set key`: the whole point of has_api_key is telling configured
 // installs from abandoned ones, so the flip must not wait a day to arrive.
 func Ping(logger *slog.Logger, baseURL string) {
-	dir, ok := pingDir()
-	if !ok {
+	pingEvery(logger, baseURL, 0)
+}
+
+// pingEvery never reports failure to the caller: telemetry that can fail a
+// user's command is worse than no telemetry.
+func pingEvery(logger *slog.Logger, baseURL string, every time.Duration) {
+	if os.Getenv(OptOutEnv) != "" {
+		return
+	}
+	dir, err := store.InitializeDataDir()
+	if err != nil {
+		return
+	}
+	db, err := usagedb.Open(store.UsageDBPath(dir))
+	if err != nil {
+		return
+	}
+	due, err := db.Due(stampKey, every)
+	_ = db.Close()
+	if err != nil || !due {
 		return
 	}
 	ping(logger, dir, baseURL)
 }
 
-func pingDir() (string, bool) {
-	if os.Getenv(OptOutEnv) != "" {
-		return "", false
-	}
-	dir, err := store.InitializeDataDir()
-	if err != nil {
-		return "", false
-	}
-	return dir, true
-}
-
-// ping never reports failure to the caller: telemetry that can fail a user's
-// command is worse than no telemetry.
 func ping(logger *slog.Logger, dir, baseURL string) {
-	if err := os.WriteFile(store.StatePath(dir, stampName), nil, 0o600); err != nil {
-		return
-	}
-
 	apiKey := ""
 	if fileStore, err := store.Open(dir); err == nil {
 		if settings, err := fileStore.LoadSettings(); err == nil {
@@ -99,11 +91,8 @@ func ping(logger *slog.Logger, dir, baseURL string) {
 	hasKey := apiKey != ""
 
 	body, err := json.Marshal(payload{
-		MachineID:  machineid.ID(),
-		Platform:   usage.NormalizeOS(runtime.GOOS),
-		Arch:       runtime.GOARCH,
-		AppVersion: buildinfo.Resolved(),
-		HasAPIKey:  hasKey,
+		MachineID: machineid.ID(),
+		HasAPIKey: hasKey,
 	})
 	if err != nil {
 		return

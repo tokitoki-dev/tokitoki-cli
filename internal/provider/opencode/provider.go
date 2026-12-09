@@ -26,11 +26,18 @@ func (p Provider) WithFileFilter(filter usage.FileFilter) usageprovider.Provider
 	return p
 }
 
+// WithRowCursors returns an OpenCode provider that reads only the sessions
+// its database has written to since the previous scan.
+func (p Provider) WithRowCursors(cursors usage.RowCursors) usageprovider.Provider {
+	p.Base = p.WithCursorsSet(cursors)
+	return p
+}
+
 // Entries loads normalized OpenCode usage entries, newest first.
 func (p Provider) Entries() ([]usage.Entry, error) {
-	entries, err := loadEntries(p.Paths(), p.Filter())
-	if err != nil {
+	entries, err := OpenCode.Entries(p.Paths(), p.Filter(), p.Cursors())
+	if usage.Fatal(err) {
 		return nil, err
 	}
-	return usageprovider.SortEntriesByTimestampDesc(entries), nil
+	return usageprovider.SortEntriesByTimestampDesc(entries), err
 }

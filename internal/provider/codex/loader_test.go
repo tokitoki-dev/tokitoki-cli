@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,8 +86,9 @@ func TestReadUsageFileSkipsReplaysAndBillsLastUsage(t *testing.T) {
 		t.Fatalf("first total = %d, want 15", entries[0].Usage.TotalTokens)
 	}
 	second := entries[1].Usage
-	if second.InputTokens != 21 || second.CacheReadInputTokens != 4 || second.OutputTokens != 12 || second.TotalTokens != 37 {
-		t.Fatalf("second usage = %+v, want last usage 21/4/12/37", second)
+	// output_tokens (12) already counts the one reasoning token.
+	if second.InputTokens != 21 || second.CacheReadInputTokens != 4 || second.OutputTokens != 11 || second.ReasoningOutputTokens != 1 || second.TotalTokens != 37 {
+		t.Fatalf("second usage = %+v, want last usage 21/4/11+1/37", second)
 	}
 	if entries[0].ID == entries[1].ID {
 		t.Fatal("distinct events share an id")
@@ -621,5 +623,199 @@ func TestReadUsageFileSkipsSubagentPrompts(t *testing.T) {
 	}
 	if len(all) != 0 {
 		t.Fatalf("entries = %+v, want none", all)
+	}
+}
+
+func readCodexFixture(t *testing.T, content string) []usage.Entry {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sessions", "rollout-x.jsonl")
+	mkdirAll(t, filepath.Dir(path))
+	writeFile(t, path, content)
+	entries, err := ReadUsageFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := entries[:0]
+	for _, entry := range entries {
+		if entry.EventKind == "" || entry.EventKind == usage.EventKindAPICall {
+			calls = append(calls, entry)
+		}
+	}
+	return calls
+}
+
+// Codex's output_tokens already counts the reasoning tokens: total_tokens is
+// input + output. The buckets we send are disjoint and priced separately, so
+// reasoning comes out of output, and what is left adds up to codex's total.
+func TestReadUsageFileSplitsReasoningOutOfOutput(t *testing.T) {
+	calls := readCodexFixture(t, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":300,"output_tokens":200,"reasoning_output_tokens":150,"total_tokens":1200},"last_usage_includes_reasoning":true}}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":30,"total_tokens":140}}}}
+`)
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want 2", len(calls))
+	}
+	got := calls[0].Usage
+	want := usage.TokenUsage{InputTokens: 100, CacheReadInputTokens: 600, CacheCreationInputTokens: 300, OutputTokens: 50, ReasoningOutputTokens: 150, TotalTokens: 1200}
+	if got != want {
+		t.Fatalf("usage = %+v, want %+v", got, want)
+	}
+	if sum := got.InputTokens + got.CacheReadInputTokens + got.CacheCreationInputTokens + got.OutputTokens + got.ReasoningOutputTokens; sum != got.TotalTokens {
+		t.Fatalf("buckets sum to %d, codex total is %d", sum, got.TotalTokens)
+	}
+	// A rollout too old to carry the flag follows the same rule.
+	if old := calls[1].Usage; old.OutputTokens != 10 || old.ReasoningOutputTokens != 30 {
+		t.Fatalf("unflagged usage = %+v, want output 10 + reasoning 30", old)
+	}
+}
+
+// Reasoning stays beside output only where the record itself says it is not
+// inside: the flag set to false, or a total that adds reasoning on top.
+func TestReadUsageFileKeepsReasoningThatIsNotInsideOutput(t *testing.T) {
+	calls := readCodexFixture(t, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":30,"total_tokens":170},"last_usage_includes_reasoning":false}}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":40,"reasoning_output_tokens":30,"total_tokens":270}}}}
+`)
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want 2", len(calls))
+	}
+	for i, call := range calls {
+		if call.Usage.OutputTokens != 40 || call.Usage.ReasoningOutputTokens != 30 {
+			t.Fatalf("call %d usage = %+v, want output 40 beside reasoning 30", i, call.Usage)
+		}
+	}
+}
+
+// The server dedupes on the id alone, so splitting the buckets differently
+// must not mint a new id for an event already uploaded.
+func TestCallIDUnchangedBySplittingBuckets(t *testing.T) {
+	calls := readCodexFixture(t, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"turn_context","payload":{"cwd":"/repo/app","model":"gpt-5"}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1000,"cached_input_tokens":600,"cache_write_input_tokens":300,"output_tokens":200,"reasoning_output_tokens":150,"total_tokens":1200}}}}
+`)
+	if len(calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(calls))
+	}
+	// The entry as binaries before the split stored it, and keyed it.
+	legacy := calls[0]
+	legacy.Usage = usage.TokenUsage{InputTokens: 400, CacheReadInputTokens: 600, OutputTokens: 200, ReasoningOutputTokens: 150, TotalTokens: 1200}
+	if calls[0].ID != StableEntryID(legacy) {
+		t.Fatalf("id = %s, want the id the event was first uploaded under %s", calls[0].ID, StableEntryID(legacy))
+	}
+}
+
+// A token_usage_record is what one response cost. The token_count that follows
+// bills it; a response the turn was aborted on gets no token_count, and is
+// billed from the record.
+func TestReadUsageFileBillsUsageRecordsNoTokenCountFollowed(t *testing.T) {
+	calls := readCodexFixture(t, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}
+{"timestamp":"2026-06-04T01:02:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}
+{"timestamp":"2026-06-04T01:02:07Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"total_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}
+{"timestamp":"2026-06-04T01:02:08Z","type":"token_usage_record","payload":{"response_id":"resp_2","usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":20,"reasoning_output_tokens":5,"total_tokens":220}}}
+{"timestamp":"2026-06-04T01:02:09Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1"}}
+{"timestamp":"2026-06-04T01:02:10Z","type":"token_usage_record","payload":{"response_id":"resp_3","usage":{"input_tokens":300,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0,"total_tokens":330}}}
+`)
+	// resp_1 is billed once, by its token_count. resp_2 is billed from its
+	// record. resp_3 is the last line: its token_count may still be on its
+	// way, so it waits for a later read.
+	if len(calls) != 2 {
+		t.Fatalf("calls = %d, want 2: %+v", len(calls), calls)
+	}
+	if calls[0].Usage.TotalTokens != 110 {
+		t.Fatalf("first total = %d, want 110", calls[0].Usage.TotalTokens)
+	}
+	aborted := calls[1]
+	want := usage.TokenUsage{InputTokens: 100, CacheReadInputTokens: 100, OutputTokens: 15, ReasoningOutputTokens: 5, TotalTokens: 220}
+	if aborted.Usage != want {
+		t.Fatalf("aborted usage = %+v, want %+v", aborted.Usage, want)
+	}
+	if aborted.Timestamp.Format(time.RFC3339) != "2026-06-04T01:02:08Z" {
+		t.Fatalf("aborted timestamp = %s, want the record's own", aborted.Timestamp)
+	}
+	if aborted.ID != usage.StableID("codex", "response", "resp_2") {
+		t.Fatalf("aborted id = %s, want one keyed on the response id", aborted.ID)
+	}
+}
+
+// The call in progress: Codex writes the token_usage_record when the response
+// ends and the token_count only once the call's tool has run. Taken from a
+// real rollout whose shell command ran 80 seconds between the two.
+const callInProgress = `{"timestamp":"2026-12-01T13:48:44Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-12-01T13:48:50Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-12-01T13:49:02.113Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080}}}
+`
+
+// tokenCountAfter is the token_count that bills callInProgress, written at.
+func tokenCountAfter(at string) string {
+	return `{"timestamp":"` + at + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080},"total_token_usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080}}}}
+`
+}
+
+// A record that is the file's last word is the call in progress. Nothing is
+// billed for it yet, however old it is, and nothing about it is kept: the
+// read after the file grows decides.
+func TestReadUsageFileLeavesTheCallInProgress(t *testing.T) {
+	if calls := readCodexFixture(t, callInProgress); len(calls) != 0 {
+		t.Fatalf("calls = %d, want 0 for the call in progress: %+v", len(calls), calls)
+	}
+}
+
+// When the token_count comes, the call is keyed on it as it always was, so an
+// event uploaded before the record was read — or by a binary that never read
+// records — is the same event. How long the tool ran makes no difference.
+func TestCallIDDoesNotDependOnHowLongTheToolRan(t *testing.T) {
+	// What a reader that ignores records bills: the ID the call was first
+	// uploaded under.
+	head := callInProgress[:strings.Index(callInProgress, `{"timestamp":"2026-12-01T13:49:02.113Z"`)]
+	for _, at := range []string{"2026-12-01T13:49:02.140Z", "2026-12-01T13:50:22.823Z", "2026-12-01T17:00:00Z"} {
+		calls := readCodexFixture(t, callInProgress+tokenCountAfter(at))
+		if len(calls) != 1 {
+			t.Fatalf("token_count at %s: calls = %d, want 1: %+v", at, len(calls), calls)
+		}
+		withoutRecord := readCodexFixture(t, head+tokenCountAfter(at))
+		if calls[0].ID != withoutRecord[0].ID {
+			t.Fatalf("token_count at %s: id = %s, want %s, the one the call had without its record", at, calls[0].ID, withoutRecord[0].ID)
+		}
+	}
+}
+
+// A call aborted before its token_count is billed from its record once the
+// abort is written, keyed on the response id.
+func TestCallAbortedInProgressIsBilledOnceTheAbortIsWritten(t *testing.T) {
+	calls := readCodexFixture(t, callInProgress+`{"timestamp":"2026-12-01T13:50:42Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1"}}
+`)
+	if len(calls) != 1 {
+		t.Fatalf("calls = %d, want 1: %+v", len(calls), calls)
+	}
+	want := usage.TokenUsage{InputTokens: 11315, CacheReadInputTokens: 13696, OutputTokens: 69, TotalTokens: 25080}
+	if calls[0].Usage != want {
+		t.Fatalf("usage = %+v, want %+v", calls[0].Usage, want)
+	}
+	if calls[0].ID != usage.StableID("codex", "response", "resp_1") {
+		t.Fatalf("id = %s, want one keyed on the response id", calls[0].ID)
+	}
+}
+
+// The rollout's first line names the codex build; every event read from the
+// file carries it.
+func TestReadUsageFileCarriesTheCodexVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-2026-06-04T01-02-03-session-1.jsonl")
+	writeFile(t, path, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app","originator":"codex-tui","cli_version":"0.173.0"}}
+{"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-06-04T01:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}
+`)
+	entries, err := ReadUsageFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("no entries")
+	}
+	for _, entry := range entries {
+		if entry.ProviderVersion != "0.173.0" {
+			t.Fatalf("%s version = %q, want 0.173.0", entry.EventKind, entry.ProviderVersion)
+		}
 	}
 }
