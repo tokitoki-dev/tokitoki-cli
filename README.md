@@ -156,8 +156,7 @@ bundle this CLI. The overview lives at
 
 ## Development
 
-Work on `dev`; releases are tagged from `main`. See
-[RELEASING.md](RELEASING.md).
+Work on `dev`; releases are tagged from `main`.
 
 Every build reports to `https://tokitoki.dev` unless its data directory holds
 `config/server_url`, a file with one URL in it. Local builds keep state in

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -707,7 +708,6 @@ func TestCallIDUnchangedBySplittingBuckets(t *testing.T) {
 // bills it; a response the turn was aborted on gets no token_count, and is
 // billed from the record.
 func TestReadUsageFileBillsUsageRecordsNoTokenCountFollowed(t *testing.T) {
-	setNow(t, "2026-06-04T01:02:11Z")
 	calls := readCodexFixture(t, `{"timestamp":"2026-06-04T01:02:03Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
 {"timestamp":"2026-06-04T01:02:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
 {"timestamp":"2026-06-04T01:02:05Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}
@@ -739,77 +739,62 @@ func TestReadUsageFileBillsUsageRecordsNoTokenCountFollowed(t *testing.T) {
 	}
 }
 
-func setNow(t *testing.T, value string) {
-	t.Helper()
-	at, err := time.Parse(time.RFC3339, value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := now
-	now = func() time.Time { return at }
-	t.Cleanup(func() { now = previous })
+// The call in progress: Codex writes the token_usage_record when the response
+// ends and the token_count only once the call's tool has run. Taken from a
+// real rollout whose shell command ran 80 seconds between the two.
+const callInProgress = `{"timestamp":"2026-12-01T13:48:44Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
+{"timestamp":"2026-12-01T13:48:50Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
+{"timestamp":"2026-12-01T13:49:02.113Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080}}}
+`
+
+// tokenCountAfter is the token_count that bills callInProgress, written at.
+func tokenCountAfter(at string) string {
+	return `{"timestamp":"` + at + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080},"total_token_usage":{"input_tokens":25011,"cached_input_tokens":13696,"cache_write_input_tokens":0,"output_tokens":69,"reasoning_output_tokens":0,"total_tokens":25080}}}}
+`
 }
 
-// A process killed mid-turn leaves a token_usage_record as the file's last
-// word. Taken from a real rollout: nothing ever followed it, so once it has
-// waited long enough it is billed from the record.
-func TestReadUsageFileBillsRecordLeftAtEndOfFile(t *testing.T) {
-	const fixture = `{"timestamp":"2026-12-04T02:33:53Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
-{"timestamp":"2026-12-04T02:33:53Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}
-{"timestamp":"2026-12-04T02:34:01Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":18479,"cached_input_tokens":13952,"cache_write_input_tokens":0,"output_tokens":102,"reasoning_output_tokens":0,"total_tokens":18581}}}
-`
-	setNow(t, "2026-12-04T02:34:30Z")
-	if calls := readCodexFixture(t, fixture); len(calls) != 0 {
-		t.Fatalf("calls = %d, want 0 while the token_count may still come: %+v", len(calls), calls)
+// A record that is the file's last word is the call in progress. Nothing is
+// billed for it yet, however old it is, and nothing about it is kept: the
+// read after the file grows decides.
+func TestReadUsageFileLeavesTheCallInProgress(t *testing.T) {
+	if calls := readCodexFixture(t, callInProgress); len(calls) != 0 {
+		t.Fatalf("calls = %d, want 0 for the call in progress: %+v", len(calls), calls)
 	}
+}
 
-	setNow(t, "2026-12-04T02:36:01Z")
-	calls := readCodexFixture(t, fixture)
+// When the token_count comes, the call is keyed on it as it always was, so an
+// event uploaded before the record was read — or by a binary that never read
+// records — is the same event. How long the tool ran makes no difference.
+func TestCallIDDoesNotDependOnHowLongTheToolRan(t *testing.T) {
+	// What a reader that ignores records bills: the ID the call was first
+	// uploaded under.
+	head := callInProgress[:strings.Index(callInProgress, `{"timestamp":"2026-12-01T13:49:02.113Z"`)]
+	for _, at := range []string{"2026-12-01T13:49:02.140Z", "2026-12-01T13:50:22.823Z", "2026-12-01T17:00:00Z"} {
+		calls := readCodexFixture(t, callInProgress+tokenCountAfter(at))
+		if len(calls) != 1 {
+			t.Fatalf("token_count at %s: calls = %d, want 1: %+v", at, len(calls), calls)
+		}
+		withoutRecord := readCodexFixture(t, head+tokenCountAfter(at))
+		if calls[0].ID != withoutRecord[0].ID {
+			t.Fatalf("token_count at %s: id = %s, want %s, the one the call had without its record", at, calls[0].ID, withoutRecord[0].ID)
+		}
+	}
+}
+
+// A call aborted before its token_count is billed from its record once the
+// abort is written, keyed on the response id.
+func TestCallAbortedInProgressIsBilledOnceTheAbortIsWritten(t *testing.T) {
+	calls := readCodexFixture(t, callInProgress+`{"timestamp":"2026-12-01T13:50:42Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-1"}}
+`)
 	if len(calls) != 1 {
 		t.Fatalf("calls = %d, want 1: %+v", len(calls), calls)
 	}
-	want := usage.TokenUsage{InputTokens: 4527, CacheReadInputTokens: 13952, OutputTokens: 102, TotalTokens: 18581}
+	want := usage.TokenUsage{InputTokens: 11315, CacheReadInputTokens: 13696, OutputTokens: 69, TotalTokens: 25080}
 	if calls[0].Usage != want {
 		t.Fatalf("usage = %+v, want %+v", calls[0].Usage, want)
 	}
-	recordID := usage.StableID("codex", "response", "resp_1")
-	if calls[0].ID != recordID {
+	if calls[0].ID != usage.StableID("codex", "response", "resp_1") {
 		t.Fatalf("id = %s, want one keyed on the response id", calls[0].ID)
-	}
-
-	// The token_count turns up after all, later than a record ever waits.
-	// It is the same request, so it carries the ID the record was billed
-	// under and the store keeps one of them.
-	late := readCodexFixture(t, fixture+`{"timestamp":"2026-12-04T02:40:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":18479,"cached_input_tokens":13952,"cache_write_input_tokens":0,"output_tokens":102,"reasoning_output_tokens":0,"total_tokens":18581},"total_token_usage":{"input_tokens":18479,"cached_input_tokens":13952,"cache_write_input_tokens":0,"output_tokens":102,"reasoning_output_tokens":0,"total_tokens":18581}}}}
-`)
-	if len(late) != 1 || late[0].ID != recordID {
-		t.Fatalf("late calls = %+v, want one with the record's id", late)
-	}
-}
-
-// The scanner's filter rejects a file that has not changed since it was last
-// read. One that ends on a waiting record is read anyway, so the record is
-// billed once it has settled; one that ends normally stays skipped.
-func TestLoadEntriesRereadsUnchangedFileThatEndsOnWaitingRecord(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "sessions")
-	mkdirAll(t, dir)
-	const head = `{"timestamp":"2026-12-04T02:33:53Z","type":"session_meta","payload":{"id":"session-1","cwd":"/repo/app"}}
-{"timestamp":"2026-12-04T02:34:01Z","type":"token_usage_record","payload":{"response_id":"resp_1","usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}
-`
-	writeFile(t, filepath.Join(dir, "rollout-waiting.jsonl"), head)
-	writeFile(t, filepath.Join(dir, "rollout-settled.jsonl"), head+`{"timestamp":"2026-12-04T02:34:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}
-`)
-	previous := now
-	now = func() time.Time { return time.Now().Add(5 * time.Minute) }
-	t.Cleanup(func() { now = previous })
-
-	entries, err := LoadEntriesFromPaths([]string{root}, "", func(string) bool { return false })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Usage.TotalTokens != 110 || filepath.Base(entries[0].SourceFile) != "rollout-waiting.jsonl" {
-		t.Fatalf("entries = %+v, want the waiting file's record only", entries)
 	}
 }
 

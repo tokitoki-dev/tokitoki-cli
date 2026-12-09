@@ -149,7 +149,7 @@ func loadRoot(e Engine, root string, filter usage.FileFilter, cursors usage.RowC
 
 	if !e.legacyFiles {
 		usageprovider.SortEntries(entries)
-		return entries, nil
+		return entries, skipped.Err()
 	}
 
 	// Older OpenCode releases wrote one JSON file per message instead of the

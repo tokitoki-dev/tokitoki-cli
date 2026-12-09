@@ -20,21 +20,6 @@ import (
 
 var ErrNoDataDirs = errors.New("no valid Codex data directories found")
 
-// recordSettle is how long a token_usage_record at the end of a file waits
-// for its token_count before it is billed from the record itself. Codex writes
-// the two a few milliseconds apart, so a record still alone after this long
-// belongs to a process that died before writing the rest.
-const recordSettle = 2 * time.Minute
-
-// recordRecheck is how long after its last write a session file is re-read on
-// every scan even though it has not changed, so that a record left waiting at
-// its end is seen again once recordSettle has passed. It spans several scan
-// intervals.
-const recordRecheck = 30 * time.Minute
-
-// now is the clock, replaceable in tests.
-var now = time.Now
-
 type codexLine struct {
 	Timestamp string          `json:"timestamp"`
 	Type      string          `json:"type"`
@@ -118,9 +103,7 @@ func LoadEntriesFromPaths(paths []string, projectFilter string, fileFilter usage
 	files := UsageFiles(paths)
 	entries := make([]usage.Entry, 0)
 	for _, file := range files {
-		// The filter is always asked, so that it records the file's state;
-		// a file whose last record is still waiting is read regardless.
-		if fileFilter != nil && !fileFilter(file) && !awaitsRecord(file) {
+		if fileFilter != nil && !fileFilter(file) {
 			continue
 		}
 		fileEntries, err := ReadUsageFile(file)
@@ -188,55 +171,14 @@ func ReadUsageFile(path string) ([]usage.Entry, error) {
 		}
 		return nil, readErr
 	}
-	// A record still waiting at the end of the file is normally about to be
-	// followed by its token_count. Once it has waited past recordSettle
-	// nothing is coming: the process was killed mid-turn.
-	if state.record != nil && now().Sub(state.record.timestamp) >= recordSettle {
-		for _, entry := range state.flushRecord() {
-			entry.SourceFile = path
-			entry.SourceLine = lineNumber
-			entry.SourceStart = offset
-			entry.SourceEnd = offset
-			entries = append(entries, entry)
-		}
-	}
+	// A record still waiting at the end of the file belongs to the call in
+	// progress: its token_count is written once the call's tool has run,
+	// which can take minutes. It is left alone, and nothing about it is kept.
+	// The file grows when the call ends, and the read that follows bills it
+	// from what is then written after it — its token_count, or an abort or
+	// the next request — the same way whenever that read happens. A process
+	// killed at this point leaves it unbilled until the session is resumed.
 	return entries, nil
-}
-
-// awaitsRecord reports whether an unchanged file must be read again: it was
-// written recently and its tail holds a token_usage_record with no
-// token_count or turn boundary after it. Only the tail is looked at, so the
-// check costs nothing next to parsing the file.
-func awaitsRecord(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || now().Sub(info.ModTime()) >= recordRecheck {
-		return false
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	const tailSize = 256 << 10
-	if info.Size() > tailSize {
-		if _, err := file.Seek(-tailSize, io.SeekEnd); err != nil {
-			return false
-		}
-	}
-	tail, err := io.ReadAll(file)
-	if err != nil {
-		return false
-	}
-	record := bytes.LastIndex(tail, []byte(`"type":"token_usage_record"`))
-	if record < 0 {
-		return false
-	}
-	for _, settled := range []string{`"type":"token_count"`, `"type":"task_started"`, `"type":"task_complete"`, `"type":"turn_aborted"`} {
-		if bytes.LastIndex(tail, []byte(settled)) > record {
-			return false
-		}
-	}
-	return true
 }
 
 type fileState struct {
@@ -411,15 +353,9 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 			}
 			state.prevTotal = total
 		}
-		// This token_count is the bill for the record that preceded it.
-		var settled *usageRecord
+		// This token_count is the bill for the record that preceded it,
+		// however long after it came: the call is keyed as it always was.
 		if state.record != nil && state.record.usage == last {
-			// A token_count this late may come after a scan already billed
-			// the record on its own; it takes the record's ID so the two
-			// are one event.
-			if timestamp.Sub(state.record.timestamp) >= recordSettle {
-				settled = state.record
-			}
 			state.record = nil
 		}
 		// A turn that cost nothing is not a request.
@@ -429,9 +365,6 @@ func parseLine(line []byte, state *fileState) []usage.Entry {
 
 		entry := state.callEntry(timestamp, last, payload.Info.IncludesReasoning)
 		entry.ID = callID(entry, last)
-		if settled != nil {
-			entry.ID = state.recordEntry(settled).ID
-		}
 		applyPatches(&entry, state.pending)
 		state.pending = nil
 		return []usage.Entry{entry}
