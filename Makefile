@@ -48,7 +48,7 @@ PROVIDER_DIRS ?= claude=$(HOME)/.claude codex=$(HOME)/.codex copilot=$(HOME)/.co
 
 .DEFAULT_GOAL := run
 
-.PHONY: run test race build build-installed data-dir server-url agent-binary linux-amd64 tidy cross
+.PHONY: run test race build build-installed data-dir server-url agent-binary linux-amd64 tidy cross recap-bundle
 
 # `make` is the quickest local integration check: build the CLI then run its
 # complete scan-and-upload operation against the server `tokitoki server-url`
@@ -58,6 +58,15 @@ run: build
 
 test:
 	go test ./...
+
+# `tokitoki wrap` runs the web app's recap engine, bundled into one script
+# (internal/recap/bundle/recap-cli.js.gz, embedded in the binary). Rebuild it
+# from tokitoki-nextjs whenever the recap's skills, prompt or page change,
+# so the CLI writes the page the web app writes.
+NEXTJS ?= ../tokitoki-nextjs
+recap-bundle:
+	cd $(NEXTJS) && node packages/recap-skills/build.mjs && node packages/recap-skills/cli/bundle.mjs
+	gzip -9 -n -c $(NEXTJS)/packages/recap-skills/dist/recap-cli.js > internal/recap/bundle/recap-cli.js.gz
 
 race:
 	go test -race ./...

@@ -632,6 +632,28 @@ func (s *DB) EventsSince(since time.Time) ([]usage.Entry, error) {
 	return entries, rows.Err()
 }
 
+// EachPayload hands every stored event's payload to fn, oldest first,
+// whatever its upload status: everything the machine has recorded, for a
+// report over all of it (`tokitoki wrap`) that would rather not hold a
+// decoded usage.Entry per event. The bytes are only valid during the call.
+func (s *DB) EachPayload(fn func(payload []byte) error) error {
+	rows, err := s.db.Query(`SELECT payload FROM usage_events ORDER BY ts, id`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return err
+		}
+		if err := fn(payload); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // PendingCount reports how many events are due for upload at now. It is the
 // cheap question "is there enough queued to be worth a request", answered
 // without claiming anything.
