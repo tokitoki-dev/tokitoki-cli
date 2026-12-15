@@ -178,6 +178,9 @@ func dispatch(args []string) int {
 	if len(args) > 0 && args[0] == "stats" {
 		return runStats(args[1:])
 	}
+	if len(args) > 0 && args[0] == "wrap" {
+		return runWrap(args[1:])
+	}
 	if len(args) > 0 && args[0] == "today" {
 		return runToday(args[1:])
 	}
@@ -1100,6 +1103,7 @@ Commands:
   get dashboard-url             Show dashboard URL
   verify key [<KEY>]            Test API key connectivity (default: stored key)
   stats [--days N] [--project NAME]  Report local usage stats as JSON
+  wrap [OPTIONS]                Write your year in review as an HTML file, with your own model
   today [--project NAME]        Show today's active time from the server as JSON
   project --project-folder DIR  Show the project a folder's work is filed under
   upload enable|disable|status  Turn uploading on or off
@@ -1428,6 +1432,7 @@ COMMANDS
   get key|hostname|dashboard-url  Retrieve settings
   verify key [<KEY>]            Test API key
   stats [--days N]              Report local usage stats as JSON (default 30 days, at most 90)
+  wrap [OPTIONS]                Write your year in review as an HTML file, with your own model
   today [--project NAME]        Today's active time and tokens, from the server
   project [OPTIONS]             Show the project a file or folder belongs to
   upload enable|disable|status  Turn uploading on or off
